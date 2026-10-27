@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+"""Dual-temperature HP fan control with hardware automatic/max states and hysteresis."""
+import json,os,signal,socket,subprocess,time
+from pathlib import Path
+running=True
+CHILD_ENV={k:v for k,v in os.environ.items() if k not in ('NOTIFY_SOCKET','WATCHDOG_USEC','WATCHDOG_PID')}
+cfg=json.loads(Path('/etc/omen-dual-fan.json').read_text())
+status_path=Path('/run/omen-dual-fan/status.json')
+
+def notify(text):
+ address=os.getenv('NOTIFY_SOCKET')
+ if address:
+  if address.startswith('@'):address='\0'+address[1:]
+  with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as sock:sock.sendto(text.encode(),address)
+def hp_path():
+ for d in Path('/sys/class/hwmon').glob('hwmon*'):
+  try:
+   if (d/'name').read_text().strip()=='hp' and (d/'pwm1_enable').exists():return d
+  except OSError:pass
+ raise RuntimeError('HP fan interface missing')
+def temperatures():
+ cpu=[]
+ for d in Path('/sys/class/hwmon').glob('hwmon*'):
+  if (d/'name').read_text().strip()=='coretemp':
+   cpu.extend(int(p.read_text())/1000 for p in d.glob('temp*_input'))
+ if not cpu:raise RuntimeError('CPU temperature unavailable')
+ line=subprocess.run(['nvidia-smi','--query-gpu=temperature.gpu','--format=csv,noheader,nounits'],check=True,capture_output=True,text=True,timeout=3,env=CHILD_ENV).stdout.strip()
+ gpu=max(float(x) for x in line.splitlines())
+ if not 0<max(cpu)<120 or not 0<gpu<120:raise RuntimeError('Invalid temperature value')
+ return max(cpu),gpu
+
+def control_mode(cpu,gpu,previous,cool_since,now,valid=True):
+ if not valid or cpu>=cfg['cpu_high_c'] or gpu>=cfg['gpu_high_c']:return 0,None
+ if previous==0:
+  if cpu<=cfg['release_c'] and gpu<=cfg['release_c']:
+   if cool_since is None:cool_since=now
+   if now-cool_since>=cfg['release_hold_s']:return 2,None
+  else:cool_since=None
+  return 0,cool_since
+ return 2,None
+
+def stop(signum,frame):
+ global running
+ running=False
+
+signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
+if Path('/sys/class/dmi/id/board_name').read_text().strip()!='8A1A':raise SystemExit('Wrong board')
+hp=hp_path();mode=int((hp/'pwm1_enable').read_text());cool_since=None;ready=False;last_write=0;failures=0
+try:
+ while running:
+  now=time.monotonic();valid=True;error=None
+  try:cpu,gpu=temperatures();failures=0
+  except Exception as exc:cpu=gpu=None;valid=False;error=str(exc);failures+=1
+  desired,cool_since=control_mode(cpu,gpu,mode,cool_since,now,valid)
+  actual=int((hp/'pwm1_enable').read_text())
+  if desired!=actual or desired==0 and now-last_write>=60:
+   (hp/'pwm1_enable').write_text(str(desired)+'\n');last_write=now
+   print(f'Fan mode={desired} CPU={cpu} GPU={gpu} sensor_error={error}',flush=True)
+  mode=desired
+  hold_path=Path('/sys/module/omen_ctgp/parameters/thermal_hold')
+  hold_state=None;hold_error=None
+  if hold_path.exists():
+   try:
+    hold_state=hold_path.read_text().strip().lower() in ('y','1','true')
+    target_hold=True if not valid or gpu>cfg['gpu_ctgp_hold_above_c'] else False if gpu<cfg['gpu_ctgp_resume_below_c'] else hold_state
+    if target_hold!=hold_state:
+     hold_path.write_text(('1' if target_hold else '0')+'\n');hold_state=target_hold
+     print(f'CTGP thermal hold={target_hold}, GPU={gpu}',flush=True)
+   except Exception as exc:
+    hold_error=str(exc);print('CTGP thermal protection error: '+hold_error,flush=True)
+  record={'time':time.strftime('%Y-%m-%dT%H:%M:%S%z'),'cpu_max_c':cpu,'gpu_c':gpu,'mode':'maximum' if mode==0 else 'firmware-auto','pwm1_enable':int((hp/'pwm1_enable').read_text()),'fan1_rpm':int((hp/'fan1_input').read_text()),'fan2_rpm':int((hp/'fan2_input').read_text()),'sensor_error':error,'ctgp_thermal_hold':hold_state,'ctgp_hold_error':hold_error,'consecutive_sensor_errors':failures,'configuration':cfg}
+  status_path.parent.mkdir(parents=True,exist_ok=True)
+  temp=status_path.with_suffix('.tmp');temp.write_text(json.dumps(record,indent=2));temp.replace(status_path)
+  if not ready:notify('READY=1\nSTATUS=CPU and GPU fan protection active');ready=True
+  notify('WATCHDOG=1')
+  for _ in range(cfg['poll_s']):
+   if not running:break
+   time.sleep(1)
+finally:
+ try:(hp/'pwm1_enable').write_text('2\n')
+ except OSError:pass

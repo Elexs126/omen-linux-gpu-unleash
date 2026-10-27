@@ -1,0 +1,76 @@
+{
+  "upstream_repository": "https://github.com/arfelious/omen-fan-control",
+  "upstream_commit": "db3193f2029e7ecb31c2a71a2e03190fa255c90e",
+  "snapshot_date": "2026-10-27",
+  "source_kind": "Full tracked working-tree snapshot; local modifications retained; no build artifacts or Git credentials",
+  "files": [
+    {
+      "file": "vendor/omen-fan-control/.gitignore",
+      "sha256": "e80af86642b43d94464089670497ef496e3c1211b1543b450de2be0413382483"
+    },
+    {
+      "file": "vendor/omen-fan-control/LICENSE.md",
+      "sha256": "5d6075b58a5531bd9bd172cb7d0ba2055480f105af2abd79cc4d6b5be03d701e"
+    },
+    {
+      "file": "vendor/omen-fan-control/Makefile",
+      "sha256": "c927eca4a1c455fccaf7995c9f8182c49a7c4ab879e34636357db9bcff0d9317"
+    },
+    {
+      "file": "vendor/omen-fan-control/README.md",
+      "sha256": "f130a1050282cfbfd97ce06032373de5ea50a2c7ce43fe41efd77a6d2160aedd"
+    },
+    {
+      "file": "vendor/omen-fan-control/assets/logo.png",
+      "sha256": "b6e0fb9fdd91d4728eef96de7d0e1c238f67425f8cf13869d8951aa1676538da"
+    },
+    {
+      "file": "vendor/omen-fan-control/dkms.conf",
+      "sha256": "34c76641fa7dd23b0837e3f55e77b197b112852d0abb931712691dd8dbd65e2a"
+    },
+    {
+      "file": "vendor/omen-fan-control/fan_curve_widget.py",
+      "sha256": "dc047f8b06ff4e925807778a02367b53e095d57d6f642682100ef146d35a2895"
+    },
+    {
+      "file": "vendor/omen-fan-control/hooks/90-hp-wmi-omen.hook",
+      "sha256": "2476466d4bf63ff2cf8ba89b3e2318618e1453772aa3a7e3b034aef378b66f73"
+    },
+    {
+      "file": "vendor/omen-fan-control/hooks/99-hp-wmi-omen.install",
+      "sha256": "8483d849d4040b970aad9f2deaf5931a76f2bcfce6a87b012ad1a0557f7409dd"
+    },
+    {
+      "file": "vendor/omen-fan-control/hooks/zz-hp-wmi-omen",
+      "sha256": "02ca62a9cb694d0f3716a0f848ead96ae28154eb092d0b65c8ff123ff11e67f4"
+    },
+    {
+      "file": "vendor/omen-fan-control/hp-wmi.c",
+      "sha256": "b91a1388d31d734e87f43b9da73357f82fb1dcec955c998a4c013f52a347e09e"
+    },
+    {
+      "file": "vendor/omen-fan-control/hp-wmi.c.orig",
+      "sha256": "795f7028ed9e9a1af5755d7372bb043b7568574842ed07145653e13f89fe8540"
+    },
+    {
+      "file": "vendor/omen-fan-control/install_driver.sh",
+      "sha256": "fcdc3dea7777f7522676238bda12951fef8ca48d84ff215c9e7d49a3f22ee550"
+    },
+    {
+      "file": "vendor/omen-fan-control/omen_cli.py",
+      "sha256": "f3360bc5f39eab838ca5e718e03335ca505a4c4afdcd0aacd948712abb5be47b"
+    },
+    {
+      "file": "vendor/omen-fan-control/omen_gui.py",
+      "sha256": "86e6df414e1781645dca249d8b79bd3f012776244d1b80f1d7bc0bbe02085469"
+    },
+    {
+      "file": "vendor/omen-fan-control/omen_logic.py",
+      "sha256": "e9cc89d58e98dcb2db38f225ed77774cccef25606d31f8ca24c1ec806378fcf7"
+    },
+    {
+      "file": "vendor/omen-fan-control/requirements.txt",
+      "sha256": "31467573ea42d9c3ef13e921eb2919d710c3498be62516bb263cf66b45ea6542"
+    }
+  ]
+}

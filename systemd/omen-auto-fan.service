@@ -1,0 +1,12 @@
+[Unit]
+Description=OMEN automatic temperature fan control
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/omen-auto-fan
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

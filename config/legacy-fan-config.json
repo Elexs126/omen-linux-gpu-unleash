@@ -1,0 +1,45 @@
+{
+    "version": 1,
+    "fan_max": 4770,
+    "calibration_wait": 30,
+    "watchdog_interval": 90,
+    "ma_window": 3,
+    "curve": [
+        [
+            45,
+            50
+        ],
+        [
+            55,
+            55
+        ],
+        [
+            65,
+            65
+        ],
+        [
+            72,
+            75
+        ],
+        [
+            78,
+            88
+        ],
+        [
+            83,
+            100
+        ]
+    ],
+    "bypass_patch_warning": false,
+    "mode": "auto",
+    "manual_pwm": 0,
+    "curve_interpolation": "smooth",
+    "bypass_root_warning": false,
+    "enable_experimental": false,
+    "thermal_profile": "omen",
+    "cached_board_name": "8A1A",
+    "debug_experimental_ui": false,
+    "shutdown_hook_enabled": false,
+    "reference_sensor": "cpu",
+    "config_source": "persistent-safe-install"
+}

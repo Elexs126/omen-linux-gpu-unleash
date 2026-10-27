@@ -1,0 +1,35 @@
+diff --git a/Makefile b/Makefile
+index fe531cb..0d924db 100644
+--- a/Makefile
++++ b/Makefile
+@@ -56,10 +56,13 @@ check-env:
+ 
+ .PHONY: omen_pp_compat.h
+ omen_pp_compat.h:
+-	@PP_HDR=$$(find $(KERNEL_BUILD) /usr/src/linux-headers-* /usr/src/kernels/* \
+-		/usr/src/linux-*-headers-* \
+-		-name platform_profile.h -path "*/linux/platform_profile.h" \
+-		2>/dev/null | head -1); \
++	@PP_HDR="$(KERNEL_BUILD)/include/linux/platform_profile.h"; \
++	if [ ! -r "$$PP_HDR" ]; then \
++		PP_HDR=$$(find /usr/src/linux-headers-* /usr/src/kernels/* \
++			/usr/src/linux-*-headers-* \
++			-name platform_profile.h -path "*/linux/platform_profile.h" \
++			2>/dev/null | head -1); \
++	fi; \
+ 	if [ -z "$$PP_HDR" ]; then \
+ 		echo "/* Warning: could not find platform_profile.h */" > $@; \
+ 		echo "#define OMEN_PP_API_NEW" >> $@; \
+diff --git a/hp-wmi.c b/hp-wmi.c
+index 84d5a17..765db66 100644
+--- a/hp-wmi.c
++++ b/hp-wmi.c
+@@ -699,7 +699,7 @@ struct victus_s_fan_table {
+ #define KEEP_ALIVE_DELAY_SECS     90
+ 
+ /* Safe fallback max RPM for boards that don't expose a fan table */
+-#define OMEN_MAX_RPM 60
++#define OMEN_MAX_RPM 47
+ 
+ static inline u8 rpm_to_pwm(u8 rpm, struct hp_wmi_hwmon_priv *priv)
+ {

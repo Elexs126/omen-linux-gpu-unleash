@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+for omen_hwmon in /sys/devices/platform/hp-wmi/hwmon/* /sys/class/hwmon/hwmon*; do
+    [ -r "$omen_hwmon/name" ] || continue
+    [ "$(cat "$omen_hwmon/name" 2>/dev/null)" = "hp" ] || continue
+
+    if [ -w "$omen_hwmon/pwm1_enable" ]; then
+        printf '2\n' > "$omen_hwmon/pwm1_enable"
+        exit 0
+    fi
+done
+
+# No HP hwmon interface means firmware control was never overridden.
+exit 0

@@ -1,0 +1,25 @@
+[Unit]
+Description=HP OMEN 8A1A CPU budget and EPP policy
+Wants=thermald.service nvidia-powerd.service
+After=thermald.service nvidia-powerd.service power-profiles-daemon.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/libexec/omen-power-policy
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=90
+TimeoutStopSec=15
+WatchdogSec=90
+RuntimeDirectory=omen-power-policy
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=full
+PrivateTmp=true
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

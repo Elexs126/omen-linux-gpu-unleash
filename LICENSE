@@ -1,0 +1,17 @@
+This repository is a collection of separately licensed components, not a
+relicensing of the Linux kernel driver or the upstream fan project.
+
+- New packaging, scripts, documentation and src/ Python/shell utilities:
+  GNU GPL version 3 or later (GPL-3.0-or-later).
+- vendor/omen-fan-control/: retains its original GNU GPL version 3 or later
+  project license, except files with a more specific existing license header.
+- kernel/hp-wmi-omen/hp-wmi.c and the corresponding vendor driver files:
+  GPL-2.0-or-later, as stated in their existing SPDX headers.
+- kernel/omen-ctgp/omen_ctgp.c: GPL-2.0, as stated in the deployed source;
+  distributed here under GPL-2.0-only.
+- Small Kbuild/DKMS build metadata in kernel/: GPL-2.0-or-later unless a
+  file already states otherwise.
+
+The complete GPL v2 and GPL v3 texts are in licenses/.
+Original copyright and attribution notices are preserved.
+See THIRD_PARTY_NOTICES.md and docs/PROVENANCE.md for source provenance.

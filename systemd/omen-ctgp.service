@@ -1,0 +1,20 @@
+[Unit]
+Description=HP OMEN 8A1A AC-only CTGP and PPAB enablement
+Requires=omen-fan-control.service omen-power-policy.service
+After=omen-fan-control.service omen-power-policy.service nvidia-powerd.service
+BindsTo=omen-fan-control.service omen-power-policy.service
+PartOf=omen-fan-control.service omen-power-policy.service
+ConditionPathExists=/sys/class/dmi/id/board_name
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/modprobe omen_ctgp enabled=1 thermal_hold=1
+ExecStop=/sbin/modprobe -r omen_ctgp
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=20
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

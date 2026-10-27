@@ -1,0 +1,3 @@
+# Preserve the exact local/upstream snapshot and literal patch whitespace.
+vendor/omen-fan-control/** -whitespace
+patches/*.patch -whitespace
