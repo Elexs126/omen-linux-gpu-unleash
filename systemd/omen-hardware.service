@@ -1,0 +1,29 @@
+[Unit]
+Description=HP OMEN 8A1A Unified Hardware Controller (Smooth Fan Curve, 175W CTGP, CPU Power Policy)
+After=systemd-modules-load.service thermald.service nvidia-powerd.service power-profiles-daemon.service
+Wants=thermald.service
+ConditionPathExists=/sys/class/dmi/id/board_name
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+ExecStart=/usr/local/libexec/omen-hardware
+ExecStopPost=/bin/sh -c 'for h in /sys/class/hwmon/hwmon*; do if [ "$(cat "$h/name" 2>/dev/null)" = "hp" ] && [ -w "$h/pwm1_enable" ]; then [ -w "$h/pwm1" ] && printf "150\n" > "$h/pwm1" && printf "1\n" > "$h/pwm1_enable"; printf "2\n" > "$h/pwm1_enable"; fi; done; /sbin/modprobe -r omen_ctgp 2>/dev/null || true'
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStartSec=45
+TimeoutStopSec=15
+WatchdogSec=45
+RuntimeDirectory=omen-hardware
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

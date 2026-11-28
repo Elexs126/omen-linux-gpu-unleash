@@ -1,5 +1,6 @@
 [Unit]
-Description=nvidia-powerd service
+Description=NVIDIA Dynamic Boost Daemon (nvidia-powerd)
+ConditionPathExists=!/lib/modprobe.d/blacklist-nvidia.conf
 StartLimitIntervalSec=infinity
 StartLimitBurst=5
 
@@ -8,6 +9,7 @@ Type=simple
 ExecStart=/usr/bin/nvidia-powerd
 Restart=on-abort
 RestartSec=10
+LogLevelMax=warning
 
 [Install]
 WantedBy=multi-user.target

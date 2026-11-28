@@ -19,8 +19,11 @@ class PackagingTests(unittest.TestCase):
             with patch.object(pkg, 'run', side_effect=AssertionError('staging must not execute a command')):
                 pkg.stage(dest)
             rows = json.loads((dest / 'payload-manifest.json').read_text())
-            self.assertGreater(len(rows), 30)
+            self.assertGreater(len(rows), 20)
             targets = {r['target'] for r in rows}
+            self.assertIn('/usr/local/libexec/omen-hardware', targets)
+            self.assertIn('/etc/omen-hardware.json', targets)
+            self.assertIn('/etc/systemd/system/omen-hardware.service', targets)
             self.assertIn('/usr/local/lib/omen-fan-control/omen_gui.py', targets)
             self.assertIn('/usr/local/lib/omen-fan-control/fan_curve_widget.py', targets)
             self.assertIn('/usr/src/omen-ctgp-1.0/omen_ctgp.c', targets)
@@ -74,21 +77,28 @@ class PackagingTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 pkg.install(Namespace(apply=True, accept_hardware_risk=False))
 
-    def test_driver_metadata_and_scope(self):
+    def test_driver_metadata_and_safe_exit_scope(self):
         c = (ROOT / 'kernel/omen-ctgp/omen_ctgp.c').read_text()
         self.assertIn('DMI_BOARD_NAME,"8A1A"', c)
         self.assertIn('memcpy(target,gpu_now,4);target[0]=ctgp;target[1]=ppab;', c)
         self.assertNotIn('ec_write(', c)
         self.assertNotIn('hp_query(0x1a', c.lower())
         self.assertNotIn('target[3]=', c)
-        unit = (ROOT / 'systemd/omen-ctgp.service').read_text()
-        self.assertIn('thermal_hold=1', unit)
-        self.assertIn('BindsTo=omen-fan-control.service omen-power-policy.service', unit)
+
+        unit = (ROOT / 'systemd/omen-hardware.service').read_text()
+        self.assertIn('ExecStart=/usr/local/libexec/omen-hardware', unit)
+        self.assertIn('printf "150\\n" > "$h/pwm1"', unit)
+        self.assertNotIn('printf "0\\n" > "$h/pwm1"', unit)
+        self.assertIn('modprobe -r omen_ctgp', unit)
+
+        src = (ROOT / 'src/omen-hardware').read_text()
+        self.assertIn('modprobe", "omen_ctgp", "enabled=1", "thermal_hold=1"', src)
+        self.assertIn('board != "8A1A"', src)
 
     def test_all_python_sources_parse_without_importing_hardware_code(self):
         import ast
         paths = list((ROOT / 'vendor').rglob('*.py')) + list((ROOT / 'scripts').glob('*.py'))
-        paths += [ROOT / 'src/omen-power-policy', ROOT / 'src/omen-dual-fan']
+        paths += [ROOT / 'src/omen-hardware']
         for path in paths:
             ast.parse(path.read_text(), filename=str(path))
 

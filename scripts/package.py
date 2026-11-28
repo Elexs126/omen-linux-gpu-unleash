@@ -6,6 +6,7 @@ No mutation without `install --apply --accept-hardware-risk` or explicit uninsta
 The staging path is useful for reviewing the exact payload without root/hardware.
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -19,10 +20,18 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 STATE = Path('/var/lib/omen-linux-gpu-unleash/install-state.json')
 BACKUPS = Path('/var/backups/omen-linux-gpu-unleash')
-SERVICES = ['omen-fan-control.service', 'omen-power-policy.service', 'omen-ctgp.service']
-RELATED = SERVICES + ['omen-auto-fan.service', 'thermald.service', 'nvidia-powerd.service']
-MODULES = [('hp-wmi-omen', '1.0', 'hp-wmi', 'kernel/hp-wmi-omen'),
-           ('omen-ctgp', '1.0', 'omen_ctgp', 'kernel/omen-ctgp')]
+SERVICES = ['omen-hardware.service']
+LEGACY_SERVICES = [
+    'omen-fan-control.service',
+    'omen-power-policy.service',
+    'omen-ctgp.service',
+    'omen-auto-fan.service',
+]
+RELATED = SERVICES + LEGACY_SERVICES + ['thermald.service', 'nvidia-powerd.service']
+MODULES = [
+    ('hp-wmi-omen', '1.0', 'hp-wmi', 'kernel/hp-wmi-omen'),
+    ('omen-ctgp', '1.0', 'omen_ctgp', 'kernel/omen-ctgp'),
+]
 
 
 def run(args, check=True):
@@ -44,16 +53,11 @@ def atomic_json(path, value):
 
 
 def payload():
-    pairs = []
-    for name in ['omen-power-policy', 'omen-dual-fan', 'omen-hp-wmi-preflight', 'omen-fan-restore-auto']:
-        pairs.append((REPO / 'src' / name, Path('/usr/local/libexec') / name, 0o755))
-    pairs.append((REPO / 'src/omen-auto-fan', Path('/usr/local/bin/omen-auto-fan'), 0o755))
-    for name in ['omen-power-policy.json', 'omen-dual-fan.json']:
-        pairs.append((REPO / 'config' / name, Path('/etc') / name, 0o644))
-    pairs.append((REPO / 'config/legacy-fan-config.json', Path('/etc/omen-fan-control/config.json'), 0o644))
-    for name in ['omen-fan-control.service', 'omen-auto-fan.service', 'omen-power-policy.service', 'omen-ctgp.service']:
-        pairs.append((REPO / 'systemd' / name, Path('/etc/systemd/system') / name, 0o644))
-    pairs.append((REPO / 'systemd/dual-temperature.conf', Path('/etc/systemd/system/omen-fan-control.service.d/dual-temperature.conf'), 0o644))
+    pairs = [
+        (REPO / 'src/omen-hardware', Path('/usr/local/libexec/omen-hardware'), 0o755),
+        (REPO / 'config/omen-hardware.json', Path('/etc/omen-hardware.json'), 0o644),
+        (REPO / 'systemd/omen-hardware.service', Path('/etc/systemd/system/omen-hardware.service'), 0o644),
+    ]
     # Keep all original tracked fan-project files, including GUI, assets and history notes.
     for source in sorted((REPO / 'vendor/omen-fan-control').rglob('*')):
         if source.is_file():
@@ -76,6 +80,16 @@ def check_platform():
         raise RuntimeError('This snapshot is qualified for Linux 7.x only; no --force override')
 
 
+def check_nvml():
+    if Path('/lib/modprobe.d/blacklist-nvidia.conf').exists():
+        return True, 'pure-iGPU mode (NVIDIA blacklisted; skipped cleanly)'
+    try:
+        ctypes.CDLL('libnvidia-ml.so.1')
+        return True, 'libnvidia-ml.so.1 loadable'
+    except OSError as exc:
+        return False, str(exc)
+
+
 def doctor():
     checks = []
     try:
@@ -83,12 +97,14 @@ def doctor():
         checks.append(('board/kernel scope', True, 'HP 8A1A, Linux 7.x'))
     except (OSError, RuntimeError) as exc:
         checks.append(('board/kernel scope', False, str(exc)))
-    for binary in ['python3', 'systemctl', 'systemd-analyze', 'busctl', 'nvidia-smi', 'nvidia-powerd', 'thermald', 'dkms', 'make', 'gcc', 'modprobe', 'depmod']:
+    for binary in ['python3', 'systemctl', 'systemd-analyze', 'busctl', 'thermald', 'dkms', 'make', 'gcc', 'modprobe', 'depmod']:
         checks.append((binary, shutil.which(binary) is not None, shutil.which(binary)))
     checks.append(('kernel headers', (Path('/lib/modules') / platform.release() / 'build/Makefile').exists(), platform.release()))
     pstate = Path('/sys/devices/system/cpu/intel_pstate/status')
     checks.append(('active intel_pstate', pstate.exists() and pstate.read_text().strip() == 'active', 'required'))
-    if shutil.which('nvidia-smi'):
+    nvml_ok, nvml_msg = check_nvml()
+    checks.append(('NVML / iGPU mode', nvml_ok, nvml_msg))
+    if not Path('/lib/modprobe.d/blacklist-nvidia.conf').exists() and shutil.which('nvidia-smi'):
         r = run(['nvidia-smi', '--query-gpu=name,power.max_limit,temperature.gpu', '--format=csv,noheader'], check=False)
         checks.append(('NVIDIA access', r.returncode == 0, r.stdout.strip() or r.stderr.strip()))
     print(json.dumps(checks, indent=2))
@@ -98,7 +114,7 @@ def doctor():
 
 def stage(destination):
     destination = Path(destination).resolve()
-    if destination == Path('/') or destination == REPO or REPO in destination.parents and destination.name == '.git':
+    if destination == Path('/') or destination == REPO or (REPO in destination.parents and destination.name == '.git'):
         raise RuntimeError('Invalid staging destination')
     if destination.exists() and any(destination.iterdir()):
         raise RuntimeError('Staging destination must be empty')
@@ -109,7 +125,7 @@ def stage(destination):
         shutil.copyfile(source, dest)
         dest.chmod(mode)
         manifest.append({'target': str(target), 'sha256': digest(dest), 'mode': oct(mode)})
-    # Driver-provided nvidia-powerd.service is preferred. This is the fallback template.
+    # Driver-provided nvidia-powerd.service is preferred; this quiet/iGPU-safe template is optional.
     fallback = destination / 'optional/nvidia-powerd.service'
     fallback.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(REPO / 'systemd/nvidia-powerd.service', fallback)
@@ -118,8 +134,10 @@ def stage(destination):
 
 
 def unit_state(unit):
-    return {'enabled': run(['systemctl', 'is-enabled', unit], False).stdout.strip(),
-            'active': run(['systemctl', 'is-active', unit], False).stdout.strip()}
+    return {
+        'enabled': run(['systemctl', 'is-enabled', unit], False).stdout.strip(),
+        'active': run(['systemctl', 'is-active', unit], False).stdout.strip(),
+    }
 
 
 def secure_boot_preflight():
@@ -162,8 +180,8 @@ def verify_existing_modules():
 def install(args):
     if not args.apply:
         print('Installation plan only. Run doctor; use stage DIR to inspect all files.')
-        print('Board: HP 8A1A only. CPU75/115W + balanced-performance; dual-temperature fans; CTGP-only DKMS.')
-        print('Will back up existing files/services, register two DKMS packages, then enable three coordinated units.')
+        print('Board: HP 8A1A only. Unified omen-hardware: smooth dual-curve fan (3C hysteresis + NVML), 175W CTGP hold, CPU 75/115W policy.')
+        print('Will back up existing files/services, disable legacy v0.1 units, register two DKMS packages, then enable omen-hardware.service.')
         print('To install deliberately: sudo python3 scripts/package.py install --apply --accept-hardware-risk')
         return
     if not args.accept_hardware_risk:
@@ -177,23 +195,30 @@ def install(args):
         raise RuntimeError('Prerequisite check failed')
     secure_boot_preflight()
     modules = verify_existing_modules()
-    if any(unit_state(s)['enabled'] == 'masked' for s in RELATED):
-        raise RuntimeError('A required or conflicting service is masked; review it manually')
+    if any(unit_state(s)['enabled'] == 'masked' for s in SERVICES + ['thermald.service']):
+        raise RuntimeError('A required service is masked; review it manually')
     files = payload()
     vendor_powerd = run(['systemctl', 'show', 'nvidia-powerd.service', '-p', 'LoadState', '--value'], False).stdout.strip()
-    if vendor_powerd == 'not-found':
+    if vendor_powerd == 'not-found' and shutil.which('nvidia-powerd'):
         files.append((REPO / 'systemd/nvidia-powerd.service', Path('/etc/systemd/system/nvidia-powerd.service'), 0o644))
     for _, target, _ in files:
         if target.is_symlink():
             raise RuntimeError(f'Refuse to replace symlink {target}; migrate that path explicitly first')
     backup = BACKUPS / time.strftime('%Y%m%d-%H%M%S')
     backup.mkdir(parents=True, mode=0o700, exist_ok=False)
-    state = {'version': (REPO / 'VERSION').read_text().strip(), 'phase': 'preparing', 'backup': str(backup),
-             'services': {s: unit_state(s) for s in RELATED}, 'runtime': runtime_state(), 'modules': modules, 'files': []}
+    state = {
+        'version': (REPO / 'VERSION').read_text().strip(),
+        'phase': 'preparing',
+        'backup': str(backup),
+        'services': {s: unit_state(s) for s in RELATED},
+        'runtime': runtime_state(),
+        'modules': modules,
+        'files': [],
+    }
     atomic_json(STATE, state)
     try:
-        run(['systemctl', 'stop', *SERVICES, 'omen-auto-fan.service'], False)
-        run(['systemctl', 'disable', 'omen-auto-fan.service'], False)
+        run(['systemctl', 'stop', *SERVICES, *LEGACY_SERVICES], False)
+        run(['systemctl', 'disable', *LEGACY_SERVICES], False)
         for source, target, mode in files:
             item = {'path': str(target), 'existed': target.exists(), 'sha256': digest(source)}
             if target.exists():
@@ -218,13 +243,12 @@ def install(args):
             if not mod['existing']:
                 run(['dkms', 'build', '-m', mod['name'], '-v', mod['version'], '-k', platform.release()])
                 run(['dkms', 'install', '-m', mod['name'], '-v', mod['version'], '-k', platform.release()])
-        run(['systemd-analyze', 'verify', '/etc/systemd/system/omen-fan-control.service',
-             '/etc/systemd/system/omen-power-policy.service', '/etc/systemd/system/omen-ctgp.service'])
+        run(['systemd-analyze', 'verify', '/etc/systemd/system/omen-hardware.service'])
         run(['systemctl', 'daemon-reload'])
-        run(['systemctl', 'enable', '--now', 'thermald.service', 'nvidia-powerd.service'])
-        run(['systemctl', 'enable', '--now', 'omen-fan-control.service'])
-        run(['systemctl', 'enable', '--now', 'omen-power-policy.service'])
-        run(['systemctl', 'enable', '--now', 'omen-ctgp.service'])
+        run(['systemctl', 'enable', '--now', 'thermald.service'])
+        if not Path('/lib/modprobe.d/blacklist-nvidia.conf').exists() and shutil.which('nvidia-powerd'):
+            run(['systemctl', 'enable', '--now', 'nvidia-powerd.service'], False)
+        run(['systemctl', 'enable', '--now', 'omen-hardware.service'])
         for unit in SERVICES:
             run(['systemctl', 'is-active', unit])
         state['phase'] = 'active'
@@ -249,8 +273,7 @@ def restore(state, force=False):
             p = Path(entry['path'])
             if p.exists() and (p.is_symlink() or digest(p) != entry['sha256']):
                 raise RuntimeError(f'Installed file changed; preserve and review it before rollback: {p}')
-    run(['systemctl', 'disable', '--now', 'omen-ctgp.service', 'omen-power-policy.service'], False)
-    run(['systemctl', 'stop', 'omen-fan-control.service'], False)
+    run(['systemctl', 'disable', '--now', *SERVICES], False)
     if Path('/sys/module/omen_ctgp').exists():
         run(['modprobe', '-r', 'omen_ctgp'])
     new_hp = any(m['name'] == 'hp-wmi-omen' and not m['existing'] for m in state['modules'])
@@ -280,15 +303,17 @@ def restore(state, force=False):
         run(['depmod', '-a'])
         run(['modprobe', 'hp_wmi'])
     run(['systemctl', 'daemon-reload'])
-    # Reset runtime-only thermald cdev changes; normal original daemon protection resumes.
     if state['services']['thermald.service']['active'] == 'active':
         run(['systemctl', 'restart', 'thermald.service'])
     for unit, old in state['services'].items():
         if old['enabled'] in ('enabled', 'enabled-runtime'):
             run(['systemctl', 'enable', unit], False)
-        elif old['enabled'] not in ('static', 'indirect', 'alias'):
+        elif old['enabled'] not in ('static', 'indirect', 'alias', ''):
             run(['systemctl', 'disable', unit], False)
-        run(['systemctl', 'start' if old['active'] == 'active' else 'stop', unit], False)
+        if old['active'] == 'active':
+            run(['systemctl', 'start', unit], False)
+        elif old['active'] in ('inactive', 'failed'):
+            run(['systemctl', 'stop', unit], False)
     rt = state['runtime']
     for path, values in rt['rapl'].items():
         for index, value in enumerate(values):
@@ -308,14 +333,13 @@ def restore(state, force=False):
 
 
 def status():
-    for path in ['/run/omen-power-policy/status.json', '/run/omen-dual-fan/status.json',
-                 '/sys/module/omen_ctgp/parameters/status']:
+    for path in ['/run/omen-hardware/status.json', '/sys/module/omen_ctgp/parameters/status']:
         print('\n' + path)
         try:
             print(Path(path).read_text())
         except OSError as exc:
             print(str(exc))
-    print(run(['systemctl', 'show', *SERVICES, '-p', 'Id', '-p', 'ActiveState', '-p', 'UnitFileState'], False).stdout)
+    print(run(['systemctl', 'show', *SERVICES, 'nvidia-powerd.service', '-p', 'Id', '-p', 'ActiveState', '-p', 'UnitFileState'], False).stdout)
 
 
 def main():

@@ -1,0 +1,946 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unified HP OMEN 8A1A hardware controller:
+- Smooth dual-curve (CPU/GPU independent) manual PWM fan control with asymmetric EMA,
+  rate limiting, AC/DC awareness, and safe 8A1A exit handling (never writes pwm1=0).
+- In-process NVML GPU temperature polling (zero subprocess overhead, never wakes suspended GPU).
+- AC 175W CTGP/PPAB thermal protection with duration debounce.
+- Low-overhead CPU RAPL / EPP / thermald power policy manager.
+"""
+import ctypes
+import json
+import os
+import platform
+import shlex
+import signal
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+CFG_PATH = Path("/etc/omen-hardware.json")
+STATE_PATH = Path("/run/omen-hardware/status.json")
+CTGP_HOLD_PATH = Path("/sys/module/omen_ctgp/parameters/thermal_hold")
+NVIDIA_BLACKLIST = Path("/lib/modprobe.d/blacklist-nvidia.conf")
+AC_ONLINE_PATHS = (
+    Path("/sys/class/power_supply/ADP1/online"),
+    Path("/sys/class/power_supply/AC/online"),
+    Path("/sys/class/power_supply/AC0/online"),
+)
+THERMALD_BUS = [
+    "busctl", "--", "call",
+    "org.freedesktop.thermald",
+    "/org/freedesktop/thermald",
+    "org.freedesktop.thermald",
+]
+CHILD_ENV = {
+    k: v for k, v in os.environ.items()
+    if k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID")
+}
+OMEN_MAX_RPM_STEPS = 47  # matches hp-wmi-omen OMEN_MAX_RPM for 8A1A
+
+running = True
+
+
+def _stop(signum, frame):
+    global running
+    running = False
+
+
+def notify(text: str) -> None:
+    address = os.getenv("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.sendto(text.encode(), address)
+
+
+def run_cmd(args, timeout=8, check=True):
+    return subprocess.run(
+        args, check=check, capture_output=True, text=True, timeout=timeout, env=CHILD_ENV
+    )
+
+
+def find_hp_hwmon() -> Path | None:
+    candidates = list(Path("/sys/devices/platform/hp-wmi/hwmon").glob("*")) + list(
+        Path("/sys/class/hwmon").glob("hwmon*")
+    )
+    for d in candidates:
+        try:
+            if (
+                (d / "name").read_text().strip() == "hp"
+                and os.access(d / "pwm1_enable", os.W_OK)
+                and os.access(d / "pwm1", os.W_OK)
+            ):
+                return d
+        except OSError:
+            continue
+    return None
+
+
+def find_coretemp_hwmon() -> Path | None:
+    for d in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if (d / "name").read_text().strip() == "coretemp":
+                return d
+        except OSError:
+            continue
+    return None
+
+
+def is_ac_online() -> bool:
+    for p in AC_ONLINE_PATHS:
+        try:
+            if p.exists():
+                return p.read_text().strip() == "1"
+        except OSError:
+            continue
+    return True
+
+
+def apply_manual_pwm(hp: Path, pwm: int, force_mode: bool = False) -> None:
+    """Apply manual PWM safely without flashing stale priv->pwm."""
+    pwm = max(100, min(255, int(pwm)))
+    actual_mode = int((hp / "pwm1_enable").read_text())
+    if actual_mode != 1 or force_mode:
+        # Write pwm1 first so priv->pwm is set before entering PWM_MODE_MANUAL.
+        (hp / "pwm1").write_text(f"{pwm}\n")
+        (hp / "pwm1_enable").write_text("1\n")
+    else:
+        (hp / "pwm1").write_text(f"{pwm}\n")
+
+
+def restore_fan_safe(safe_exit_pwm: int = 150) -> None:
+    """Safely release manual fan control on 8A1A.
+    NEVER write pwm1=0 on 8A1A (WMI 0x2E [0,0] stops Fan2 to 0 RPM for 120s).
+    Instead set a safe mid RPM (~2700 RPM), then switch pwm1_enable=2 to cancel
+    hp-wmi's 90s keepalive so the EC hands back smoothly to BIOS AUTO after 120s.
+    """
+    hp = find_hp_hwmon()
+    if hp is None:
+        return
+    safe_pwm = max(120, min(220, int(safe_exit_pwm)))
+    try:
+        (hp / "pwm1").write_text(f"{safe_pwm}\n")
+        (hp / "pwm1_enable").write_text("1\n")
+        (hp / "pwm1_enable").write_text("2\n")
+    except OSError:
+        try:
+            (hp / "pwm1_enable").write_text("2\n")
+        except OSError:
+            pass
+
+
+def ensure_hp_wmi_dkms() -> Path:
+    krel = platform.release()
+    info_file = run_cmd(["modinfo", "-k", krel, "-F", "filename", "hp_wmi"], check=False).stdout.strip()
+    info_src = run_cmd(["modinfo", "-k", krel, "-F", "srcversion", "hp_wmi"], check=False).stdout.strip()
+    loaded_src_path = Path("/sys/module/hp_wmi/srcversion")
+    loaded_src = loaded_src_path.read_text().strip() if loaded_src_path.exists() else ""
+
+    def load_stock_fallback():
+        restore_fan_safe()
+        run_cmd(["modprobe", "-r", "hp_wmi"], check=False)
+        for mod in ("wmi", "sparse_keymap", "platform_profile"):
+            run_cmd(["modprobe", mod], check=False)
+        base = Path(f"/lib/modules/{krel}/kernel/drivers/platform/x86/hp")
+        for name in ("hp-wmi.ko", "hp-wmi.ko.zst", "hp-wmi.ko.xz", "hp-wmi.ko.gz"):
+            p = base / name
+            if p.exists():
+                run_cmd(["insmod", str(p)], check=False)
+                break
+
+    if "/updates/dkms/" not in info_file:
+        run_cmd(["modprobe", "hp_wmi"], check=False)
+        raise RuntimeError(f"Signed DKMS hp_wmi unavailable for {krel} (got: {info_file or 'none'})")
+
+    if loaded_src and info_src and loaded_src != info_src:
+        restore_fan_safe()
+        res = run_cmd(["modprobe", "-r", "hp_wmi"], check=False)
+        if res.returncode != 0:
+            raise RuntimeError("hp_wmi is busy; cannot switch to DKMS module")
+
+    if run_cmd(["modprobe", "hp_wmi"], check=False).returncode != 0:
+        load_stock_fallback()
+        raise RuntimeError("DKMS hp_wmi failed to load; restored stock module")
+
+    hp = find_hp_hwmon()
+    if hp is None:
+        load_stock_fallback()
+        raise RuntimeError("hp_wmi loaded but pwm1/pwm1_enable unavailable; restored stock module")
+
+    print(f"omen-hardware: hp_wmi ready ({info_file}) via {hp}", flush=True)
+    return hp
+
+
+def validate_curve(points, name: str, min_pwm: int) -> list[list[int]]:
+    if not isinstance(points, list) or len(points) < 2:
+        raise ValueError(f"Invalid {name}: expected at least 2 [temp_c, pwm] points")
+    cleaned = []
+    prev_t = -1
+    prev_p = -1
+    for pt in points:
+        if not isinstance(pt, list) or len(pt) != 2:
+            raise ValueError(f"Invalid point in {name}: {pt!r}")
+        t, p = pt
+        if not isinstance(t, (int, float)) or isinstance(t, bool) or not (30 <= t <= 105):
+            raise ValueError(f"Invalid temp in {name}: {t!r}")
+        if not isinstance(p, (int, float)) or isinstance(p, bool) or not (min_pwm <= p <= 255):
+            raise ValueError(f"Invalid pwm in {name}: {p!r} (expected {min_pwm}..255)")
+        ti, pi = int(round(t)), int(round(p))
+        if ti <= prev_t:
+            raise ValueError(f"{name} temps must be strictly increasing: {points!r}")
+        if pi < prev_p:
+            raise ValueError(f"{name} pwms must be non-decreasing: {points!r}")
+        cleaned.append([ti, pi])
+        prev_t, prev_p = ti, pi
+    return cleaned
+
+
+def validate_cfg(raw: dict) -> dict:
+    fan = raw.get("fan", {})
+    ctgp = raw.get("gpu_ctgp", {})
+    cpu = raw.get("cpu_power", {})
+
+    def num_i(d, k, lo, hi, default=None):
+        v = d.get(k, default)
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not (lo <= v <= hi):
+            raise ValueError(f"Invalid {k}: {v!r} (expected {lo}..{hi})")
+        return int(round(v))
+
+    def num_f(d, k, lo, hi, default=None):
+        v = d.get(k, default)
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not (lo <= v <= hi):
+            raise ValueError(f"Invalid {k}: {v!r} (expected {lo}..{hi})")
+        return float(v)
+
+    poll_s = num_i(fan, "poll_s", 1, 10, 2)
+    min_pwm = num_i(fan, "min_pwm", 95, 160, 100)
+    safe_exit_pwm = num_i(fan, "safe_exit_pwm", 120, 220, 150)
+    keepalive_s = num_i(fan, "keepalive_s", 30, 85, 60)
+    max_step_up = num_i(fan, "max_step_up", 10, 155, 35)
+    max_step_down = num_i(fan, "max_step_down", 2, 40, 6)
+    cpu_ema_up = num_f(fan, "cpu_ema_up", 0.05, 1.0, 0.35)
+    cpu_ema_down = num_f(fan, "cpu_ema_down", 0.02, 1.0, 0.12)
+    gpu_ema_up = num_f(fan, "gpu_ema_up", 0.05, 1.0, 0.65)
+    gpu_ema_down = num_f(fan, "gpu_ema_down", 0.02, 1.0, 0.18)
+    cpu_hyst = num_f(fan, "cpu_hysteresis_c", 0.0, 10.0, 3.0)
+    gpu_hyst = num_f(fan, "gpu_hysteresis_c", 0.0, 10.0, 3.0)
+    cpu_emergency_c = num_i(fan, "cpu_emergency_c", 85, 100, 95)
+    gpu_emergency_c = num_i(fan, "gpu_emergency_c", 78, 92, 85)
+    dc_temp_offset_c = num_i(fan, "dc_temp_offset_c", 0, 15, 5)
+    dc_max_pwm = num_i(fan, "dc_max_pwm", min_pwm, 255, 215)
+    sensor_fail_threshold = num_i(fan, "sensor_fail_threshold", 1, 10, 3)
+
+    cpu_curve = validate_curve(fan.get("cpu_curve"), "cpu_curve", min_pwm)
+    gpu_curve = validate_curve(fan.get("gpu_curve"), "gpu_curve", min_pwm)
+
+    ctgp_enabled = bool(ctgp.get("enabled", True))
+    hold_above = num_i(ctgp, "hold_above_c", 75, 92, 88)
+    resume_below = num_i(ctgp, "resume_below_c", 60, hold_above - 4, 78)
+    hold_delay_s = num_i(ctgp, "hold_delay_s", 0, 30, 6)
+    resume_delay_s = num_i(ctgp, "resume_delay_s", 0, 30, 4)
+
+    pl1 = num_i(cpu, "pl1_w", 20, 115, 75)
+    pl2 = num_i(cpu, "pl2_w", pl1, 150, 115)
+    sync_s = num_i(cpu, "sync_interval_s", 2, 30, 6)
+    thermald_audit_s = num_i(cpu, "thermald_audit_s", 15, 300, 60)
+
+    epp = cpu.get("epp", "balance_performance")
+    avail = set()
+    for pol in sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*")):
+        f = pol / "energy_performance_available_preferences"
+        if f.exists():
+            avail = set(f.read_text().split())
+            break
+    allowed = avail or {"default", "performance", "balance_performance", "balance_power", "power"}
+    if not isinstance(epp, str) or epp not in allowed:
+        raise ValueError(f"Invalid epp: {epp!r} (allowed: {sorted(allowed)})")
+
+    return {
+        "fan": {
+            "poll_s": poll_s,
+            "min_pwm": min_pwm,
+            "safe_exit_pwm": safe_exit_pwm,
+            "keepalive_s": keepalive_s,
+            "max_step_up": max_step_up,
+            "max_step_down": max_step_down,
+            "cpu_ema_up": cpu_ema_up,
+            "cpu_ema_down": cpu_ema_down,
+            "gpu_ema_up": gpu_ema_up,
+            "gpu_ema_down": gpu_ema_down,
+            "cpu_hysteresis_c": cpu_hyst,
+            "gpu_hysteresis_c": gpu_hyst,
+            "cpu_emergency_c": cpu_emergency_c,
+            "gpu_emergency_c": gpu_emergency_c,
+            "dc_temp_offset_c": dc_temp_offset_c,
+            "dc_max_pwm": dc_max_pwm,
+            "sensor_fail_threshold": sensor_fail_threshold,
+            "cpu_curve": cpu_curve,
+            "gpu_curve": gpu_curve,
+        },
+        "gpu_ctgp": {
+            "enabled": ctgp_enabled,
+            "hold_above_c": hold_above,
+            "resume_below_c": resume_below,
+            "hold_delay_s": hold_delay_s,
+            "resume_delay_s": resume_delay_s,
+        },
+        "cpu_power": {
+            "pl1_w": pl1,
+            "pl2_w": pl2,
+            "epp": epp,
+            "sync_interval_s": sync_s,
+            "thermald_audit_s": thermald_audit_s,
+        },
+    }
+
+
+def interpolate_curve(temp_c: float, curve: list[list[int]]) -> float:
+    if temp_c <= curve[0][0]:
+        return float(curve[0][1])
+    if temp_c >= curve[-1][0]:
+        return float(curve[-1][1])
+    for i in range(len(curve) - 1):
+        t0, p0 = curve[i]
+        t1, p1 = curve[i + 1]
+        if t0 <= temp_c <= t1:
+            frac = (temp_c - t0) / (t1 - t0)
+            return p0 + frac * (p1 - p0)
+    return float(curve[-1][1])
+
+
+def pwm_rpm_bucket(pwm: int) -> int:
+    return (pwm * OMEN_MAX_RPM_STEPS + 127) // 255
+
+
+def update_asymmetric_ema(prev: float | None, raw: float, alpha_up: float, alpha_down: float, emergency_c: float) -> float:
+    if prev is None:
+        return raw
+    if raw >= emergency_c:
+        return max(prev, raw)
+    alpha = alpha_up if raw >= prev else alpha_down
+    return prev + alpha * (raw - prev)
+
+
+def update_hysteresis_temp(
+    prev_eff: float | None,
+    ema: float,
+    raw: float,
+    hyst_c: float,
+    min_curve_c: float,
+    emergency_c: float,
+) -> float:
+    """FanControl/ThinkPad-style directional temperature hysteresis:
+    - Immediate response on heat-up or emergency.
+    - Hold anchor temperature during small downward dips within hyst_c to stop hunting.
+    - Release cleanly at/below curve minimum so idle always reaches quiet min_pwm.
+    """
+    if prev_eff is None or raw >= emergency_c:
+        return max(ema, raw) if raw >= emergency_c else ema
+    if ema >= prev_eff:
+        return ema
+    if ema <= min_curve_c:
+        return ema
+    if ema <= prev_eff - hyst_c:
+        return ema + hyst_c
+    return prev_eff
+
+
+class NvmlGpuReader:
+    """In-process NVML reader via ctypes; zero subprocesses, never wakes suspended/disabled GPU."""
+
+    def __init__(self):
+        self._lib = None
+        self._inited = False
+        self._handles = []
+        self._pci_devs: list[Path] | None = None
+
+    def _discover_pci(self) -> list[Path]:
+        devs = []
+        for dev in Path("/sys/bus/pci/devices").iterdir():
+            try:
+                if (
+                    (dev / "vendor").read_text().strip().lower() == "0x10de"
+                    and (dev / "class").read_text().strip().lower().startswith("0x03")
+                ):
+                    devs.append(dev)
+            except OSError:
+                continue
+        return devs
+
+    def gpu_state(self) -> str:
+        """Return 'disabled', 'suspended', or 'active' without waking the GPU."""
+        if NVIDIA_BLACKLIST.exists() or not Path("/sys/module/nvidia").exists():
+            return "disabled"
+        if self._pci_devs is None:
+            self._pci_devs = self._discover_pci()
+        if not self._pci_devs:
+            return "disabled"
+        for dev in self._pci_devs:
+            try:
+                if (dev / "power/runtime_status").read_text().strip() != "suspended":
+                    return "active"
+            except OSError:
+                continue
+        return "suspended"
+
+    def shutdown(self) -> None:
+        if self._inited and self._lib is not None:
+            try:
+                self._lib.nvmlShutdown()
+            except Exception:
+                pass
+        self._inited = False
+        self._handles = []
+
+    def _ensure_init(self) -> None:
+        if self._inited and self._handles:
+            return
+        if self._lib is None:
+            self._lib = ctypes.CDLL("libnvidia-ml.so.1")
+            self._lib.nvmlInit_v2.restype = ctypes.c_int
+            self._lib.nvmlShutdown.restype = ctypes.c_int
+            self._lib.nvmlDeviceGetCount_v2.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+            self._lib.nvmlDeviceGetCount_v2.restype = ctypes.c_int
+            self._lib.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            self._lib.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+            self._lib.nvmlDeviceGetTemperature.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)
+            ]
+            self._lib.nvmlDeviceGetTemperature.restype = ctypes.c_int
+
+        rc = self._lib.nvmlInit_v2()
+        if rc != 0:
+            raise RuntimeError(f"nvmlInit_v2 failed (rc={rc})")
+        self._inited = True
+
+        count = ctypes.c_uint(0)
+        rc = self._lib.nvmlDeviceGetCount_v2(ctypes.byref(count))
+        if rc != 0 or count.value == 0:
+            self.shutdown()
+            raise RuntimeError(f"nvmlDeviceGetCount_v2 failed (rc={rc}, count={count.value})")
+
+        handles = []
+        for idx in range(count.value):
+            h = ctypes.c_void_p()
+            rc = self._lib.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(h))
+            if rc != 0:
+                self.shutdown()
+                raise RuntimeError(f"nvmlDeviceGetHandleByIndex_v2({idx}) failed (rc={rc})")
+            handles.append(h)
+        self._handles = handles
+
+    def read_temp(self) -> tuple[float | None, str]:
+        state = self.gpu_state()
+        if state != "active":
+            if self._inited:
+                self.shutdown()
+            return None, state
+
+        try:
+            self._ensure_init()
+            temps = []
+            t_val = ctypes.c_uint(0)
+            for h in self._handles:
+                rc = self._lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(t_val))
+                if rc != 0:
+                    raise RuntimeError(f"nvmlDeviceGetTemperature failed (rc={rc})")
+                temps.append(float(t_val.value))
+            gpu_max = max(temps)
+            if not (0.0 < gpu_max < 120.0):
+                raise RuntimeError(f"Invalid GPU temperature: {gpu_max}")
+            return gpu_max, "active"
+        except Exception:
+            self.shutdown()
+            raise
+
+
+class CpuTempReader:
+    def __init__(self):
+        self._hwmon = find_coretemp_hwmon()
+        self._inputs: list[Path] = []
+        self._refresh_inputs()
+
+    def _refresh_inputs(self) -> None:
+        if self._hwmon is None or not self._hwmon.exists():
+            self._hwmon = find_coretemp_hwmon()
+        if self._hwmon is not None:
+            self._inputs = sorted(self._hwmon.glob("temp*_input"))
+        else:
+            self._inputs = []
+
+    def read_max(self) -> float:
+        if not self._inputs:
+            self._refresh_inputs()
+        vals = []
+        for p in self._inputs:
+            try:
+                vals.append(int(p.read_text()) / 1000.0)
+            except OSError:
+                continue
+        if not vals:
+            self._refresh_inputs()
+            for p in self._inputs:
+                try:
+                    vals.append(int(p.read_text()) / 1000.0)
+                except OSError:
+                    continue
+        if not vals:
+            raise RuntimeError("CPU temperature unavailable")
+        cpu_max = max(vals)
+        if not (0.0 < cpu_max < 120.0):
+            raise RuntimeError(f"Invalid CPU temperature: {cpu_max}")
+        return cpu_max
+
+
+class CpuPowerManager:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.cached_indices = {}
+        self.last_pid = None
+        self.last_sleep_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+        self.last_sync = 0.0
+        self.last_thermald_audit = 0.0
+        self.last_status = {}
+        self.last_error = None
+        self._domains_cache = None
+
+    def _dbus(self, method, sig=None, *args):
+        cmd = THERMALD_BUS + [method] + ([sig, *map(str, args)] if sig else [])
+        return run_cmd(cmd, timeout=8).stdout.strip()
+
+    def _cdevs(self, refresh=False):
+        result = {}
+        if refresh or not self.cached_indices:
+            count = int(self._dbus("GetCdevCount").split()[-1])
+            self.cached_indices = {}
+            for idx in range(count):
+                fields = shlex.split(self._dbus("GetCdevInformation", "u", idx))
+                if len(fields) >= 5 and fields[1] in ("rapl_controller", "intel_pstate"):
+                    self.cached_indices[fields[1]] = idx
+                    result[fields[1]] = {
+                        "index": idx,
+                        "min": int(fields[2]),
+                        "max": int(fields[3]),
+                        "current": int(fields[4]),
+                    }
+        else:
+            for name, idx in list(self.cached_indices.items()):
+                fields = shlex.split(self._dbus("GetCdevInformation", "u", idx))
+                if len(fields) < 5 or fields[1] != name:
+                    return self._cdevs(refresh=True)
+                result[name] = {
+                    "index": idx,
+                    "min": int(fields[2]),
+                    "max": int(fields[3]),
+                    "current": int(fields[4]),
+                }
+        return result
+
+    def _domains(self):
+        if self._domains_cache is None:
+            res = []
+            for p in (Path("/sys/class/powercap/intel-rapl:0"), Path("/sys/class/powercap/intel-rapl-mmio:0")):
+                if p.exists() and (p / "name").read_text().strip() == "package-0":
+                    res.append(p)
+            if not res:
+                raise RuntimeError("No package-0 RAPL domains")
+            self._domains_cache = res
+        return self._domains_cache
+
+    @staticmethod
+    def _limit_paths(domain: Path):
+        found = {}
+        for name in domain.glob("constraint_*_name"):
+            label = name.read_text().strip()
+            if label in ("long_term", "short_term"):
+                found[label] = domain / (name.name[:-5] + "_power_limit_uw")
+        if set(found) != {"long_term", "short_term"}:
+            raise RuntimeError(f"Missing long/short RAPL constraint in {domain}")
+        return found
+
+    def _apply_cpu(self, initial=False):
+        changed = []
+        pl1_uw = self.cfg["pl1_w"] * 1_000_000
+        pl2_uw = self.cfg["pl2_w"] * 1_000_000
+        for dom in self._domains():
+            lpaths = self._limit_paths(dom)
+            for label, target in (("long_term", pl1_uw), ("short_term", pl2_uw)):
+                f = lpaths[label]
+                old = int(f.read_text())
+                if initial or old > target:
+                    f.write_text(f"{target}\n")
+                    changed.append(f"{dom.name}/{label}={target // 1_000_000}W")
+
+        for pol in sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*")):
+            if (pol / "scaling_driver").read_text().strip() != "intel_pstate":
+                raise RuntimeError("Unexpected CPU scaling driver")
+            epp_f = pol / "energy_performance_preference"
+            if epp_f.read_text().strip() != self.cfg["epp"]:
+                epp_f.write_text(self.cfg["epp"] + "\n")
+            if initial:
+                (pol / "scaling_max_freq").write_text((pol / "cpuinfo_max_freq").read_text().strip() + "\n")
+        if initial:
+            Path("/sys/devices/system/cpu/intel_pstate/max_perf_pct").write_text("100\n")
+        if changed:
+            print("omen-hardware: CPU limits applied: " + ", ".join(changed), flush=True)
+
+    def _configure_thermald(self, devices):
+        if "rapl_controller" not in devices or "intel_pstate" not in devices:
+            raise RuntimeError("thermald controllers unavailable")
+        rapl = devices["rapl_controller"]
+        target = self.cfg["pl1_w"] * 1_000_000
+        floor = rapl["max"] if 0 < rapl["max"] < target else 15_000_000
+        if rapl["min"] != target:
+            self._dbus("UpdateCoolingDevice", "ssiii", "rapl_controller", "", target, floor, -max(target // 20, 1))
+            print(f"omen-hardware: thermald RAPL ceiling set to {self.cfg['pl1_w']}W", flush=True)
+        pst = devices["intel_pstate"]
+        if pst["min"] != 0:
+            self._dbus("UpdateCoolingDevice", "ssiii", "intel_pstate", "", 0, max(pst["max"], 10), 1)
+            print("omen-hardware: thermald intel_pstate min cap cleared", flush=True)
+
+    def _thermald_pid_alive(self) -> bool:
+        if not self.last_pid:
+            return False
+        comm = Path(f"/proc/{self.last_pid}/comm")
+        try:
+            return comm.exists() and comm.read_text().strip() == "thermald"
+        except OSError:
+            return False
+
+    def maybe_sync(self, now: float, resumed: bool = False) -> None:
+        if self.last_sync > 0 and not resumed and (now - self.last_sync) < self.cfg["sync_interval_s"]:
+            return
+        self.last_sync = now
+        try:
+            startup = self.last_pid is None
+            pid_alive = self._thermald_pid_alive()
+            need_audit = (
+                startup
+                or resumed
+                or not pid_alive
+                or (now - self.last_thermald_audit) >= self.cfg["thermald_audit_s"]
+            )
+
+            restarted = False
+            pid = self.last_pid
+            if need_audit:
+                pid = int(run_cmd(["systemctl", "show", "thermald.service", "-p", "MainPID", "--value"]).stdout.strip())
+                if not pid:
+                    raise RuntimeError("thermald not running")
+                restarted = self.last_pid not in (None, pid)
+                devs = self._cdevs(refresh=(startup or restarted))
+                self._configure_thermald(devs)
+                self.last_thermald_audit = now
+
+            if startup:
+                self._apply_cpu(initial=True)
+            else:
+                self._apply_cpu(initial=False)
+                if restarted or resumed:
+                    for pol in sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*")):
+                        (pol / "scaling_max_freq").write_text((pol / "cpuinfo_max_freq").read_text().strip() + "\n")
+                    Path("/sys/devices/system/cpu/intel_pstate/max_perf_pct").write_text("100\n")
+
+            self.last_pid = pid
+            rapl_now = {
+                dom.name: {k: int(v.read_text()) / 1e6 for k, v in self._limit_paths(dom).items()}
+                for dom in self._domains()
+            }
+            self.last_status = {
+                "thermald_pid": pid,
+                "rapl_w": rapl_now,
+                "epp": self.cfg["epp"],
+                "max_perf_pct": int(Path("/sys/devices/system/cpu/intel_pstate/max_perf_pct").read_text()),
+            }
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = repr(exc)
+            self.last_thermald_audit = 0.0
+            print(f"omen-hardware: CPU power sync warning: {self.last_error}", flush=True)
+
+
+def main():
+    vendor = Path("/sys/class/dmi/id/sys_vendor").read_text().strip()
+    board = Path("/sys/class/dmi/id/board_name").read_text().strip()
+    if vendor != "HP" or board != "8A1A":
+        raise SystemExit(f"Unsupported platform: {vendor} / {board}")
+
+    cfg = validate_cfg(json.loads(CFG_PATH.read_text()))
+    fan_cfg = cfg["fan"]
+    ctgp_cfg = cfg["gpu_ctgp"]
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    hp = ensure_hp_wmi_dkms()
+
+    ctgp_loaded = False
+    if ctgp_cfg["enabled"] and not NVIDIA_BLACKLIST.exists():
+        if not CTGP_HOLD_PATH.exists():
+            res = run_cmd(["modprobe", "omen_ctgp", "enabled=1", "thermal_hold=1"], check=False)
+            if res.returncode == 0:
+                ctgp_loaded = True
+                print("omen-hardware: omen_ctgp loaded (AC 175W CTGP/PPAB enabled)", flush=True)
+            else:
+                print(f"omen-hardware: omen_ctgp load skipped/failed: {res.stderr.strip()}", flush=True)
+        else:
+            ctgp_loaded = True
+
+    cpu_reader = CpuTempReader()
+    gpu_reader = NvmlGpuReader()
+    cpu_mgr = CpuPowerManager(cfg["cpu_power"])
+
+    cpu_ema: float | None = None
+    gpu_ema: float | None = None
+    cpu_eff: float | None = None
+    gpu_eff: float | None = None
+    last_cpu_raw: float | None = None
+    last_gpu_raw: float | None = None
+    cpu_fail_count = 0
+    gpu_fail_count = 0
+
+    applied_pwm: int | None = None
+    last_written_bucket: int | None = None
+    last_fan_write = 0.0
+    last_logged_pwm: int | None = None
+    last_log_time = 0.0
+    last_failsafe = False
+
+    ctgp_over_since: float | None = None
+    ctgp_under_since: float | None = None
+
+    last_sleep_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+    ready = False
+
+    try:
+        while running:
+            now = time.monotonic()
+            sleep_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - now
+            resumed = (sleep_offset - last_sleep_offset) > 2.0
+            last_sleep_offset = sleep_offset
+            if resumed:
+                print("omen-hardware: resume detected; refreshing fan PWM and CPU policy", flush=True)
+
+            # 1. Read CPU & GPU temperatures independently with fault tolerance
+            cpu_err = None
+            gpu_err = None
+            try:
+                cpu_raw = cpu_reader.read_max()
+                last_cpu_raw = cpu_raw
+                cpu_fail_count = 0
+            except Exception as exc:
+                cpu_fail_count += 1
+                cpu_err = str(exc)
+                cpu_raw = last_cpu_raw if cpu_fail_count < fan_cfg["sensor_fail_threshold"] else None
+
+            try:
+                gpu_raw, gpu_state = gpu_reader.read_temp()
+                if gpu_state == "active":
+                    last_gpu_raw = gpu_raw
+                else:
+                    last_gpu_raw = None
+                    gpu_ema = None
+                    gpu_eff = None
+                gpu_fail_count = 0
+            except Exception as exc:
+                gpu_fail_count += 1
+                gpu_err = str(exc)
+                gpu_state = "error"
+                gpu_raw = last_gpu_raw if gpu_fail_count < fan_cfg["sensor_fail_threshold"] else None
+
+            sensor_errs = [e for e in (cpu_err, gpu_err) if e]
+            sensor_err = "; ".join(sensor_errs) if sensor_errs else None
+            consec_fails = max(cpu_fail_count, gpu_fail_count)
+            failsafe = (
+                cpu_fail_count >= fan_cfg["sensor_fail_threshold"]
+                or gpu_fail_count >= fan_cfg["sensor_fail_threshold"]
+            )
+
+            # 2. Compute smooth dual-curve target PWM
+            ac_online = is_ac_online()
+            dc_offset = 0.0 if ac_online else float(fan_cfg["dc_temp_offset_c"])
+
+            if cpu_raw is not None:
+                cpu_ema = update_asymmetric_ema(
+                    cpu_ema, cpu_raw, fan_cfg["cpu_ema_up"], fan_cfg["cpu_ema_down"], fan_cfg["cpu_emergency_c"]
+                )
+                cpu_eff = update_hysteresis_temp(
+                    cpu_eff,
+                    cpu_ema,
+                    cpu_raw,
+                    fan_cfg["cpu_hysteresis_c"],
+                    fan_cfg["cpu_curve"][0][0] + dc_offset,
+                    fan_cfg["cpu_emergency_c"],
+                )
+            if gpu_raw is not None:
+                gpu_ema = update_asymmetric_ema(
+                    gpu_ema, gpu_raw, fan_cfg["gpu_ema_up"], fan_cfg["gpu_ema_down"], fan_cfg["gpu_emergency_c"]
+                )
+                gpu_eff = update_hysteresis_temp(
+                    gpu_eff,
+                    gpu_ema,
+                    gpu_raw,
+                    fan_cfg["gpu_hysteresis_c"],
+                    fan_cfg["gpu_curve"][0][0] + dc_offset,
+                    fan_cfg["gpu_emergency_c"],
+                )
+
+            if failsafe:
+                pwm_cpu = 255.0
+                pwm_gpu = 255.0
+                target_pwm = 255
+            else:
+                pwm_cpu = interpolate_curve((cpu_eff - dc_offset), fan_cfg["cpu_curve"]) if cpu_eff is not None else float(fan_cfg["min_pwm"])
+                pwm_gpu = interpolate_curve((gpu_eff - dc_offset), fan_cfg["gpu_curve"]) if gpu_eff is not None else float(fan_cfg["min_pwm"])
+                raw_target = int(round(max(pwm_cpu, pwm_gpu)))
+                if not ac_online:
+                    emergency = (
+                        (cpu_raw is not None and cpu_raw >= fan_cfg["cpu_emergency_c"])
+                        or (gpu_raw is not None and gpu_raw >= fan_cfg["gpu_emergency_c"])
+                    )
+                    if not emergency:
+                        raw_target = min(raw_target, fan_cfg["dc_max_pwm"])
+                target_pwm = max(fan_cfg["min_pwm"], min(255, raw_target))
+
+            # 3. Rate-limit PWM changes (fast up, silky-smooth down)
+            if applied_pwm is None or failsafe:
+                next_pwm = target_pwm
+            elif target_pwm > applied_pwm:
+                next_pwm = min(target_pwm, applied_pwm + fan_cfg["max_step_up"])
+            elif target_pwm < applied_pwm:
+                next_pwm = max(target_pwm, applied_pwm - fan_cfg["max_step_down"])
+            else:
+                next_pwm = applied_pwm
+
+            # 4. Write to hwmon only when RPM bucket changes, mode drifted, resumed, or keepalive due
+            bucket = pwm_rpm_bucket(next_pwm)
+            actual_mode = int((hp / "pwm1_enable").read_text())
+            need_write = (
+                actual_mode != 1
+                or last_written_bucket != bucket
+                or resumed
+                or (now - last_fan_write) >= fan_cfg["keepalive_s"]
+            )
+            if need_write:
+                apply_manual_pwm(hp, next_pwm, force_mode=(actual_mode != 1 or resumed))
+                last_fan_write = now
+                last_written_bucket = bucket
+
+                should_log = (
+                    last_logged_pwm is None
+                    or failsafe != last_failsafe
+                    or actual_mode != 1
+                    or (abs(next_pwm - last_logged_pwm) >= 25 and (now - last_log_time) >= 10.0)
+                )
+                if should_log:
+                    print(
+                        f"omen-hardware: fan pwm={next_pwm} (~{bucket * 100} RPM) "
+                        f"CPU={cpu_raw}/{round(cpu_ema, 1) if cpu_ema is not None else None}C "
+                        f"GPU={gpu_raw}/{round(gpu_ema, 1) if gpu_ema is not None else None}C ({gpu_state}) "
+                        f"pwr={'AC' if ac_online else 'DC'} failsafe={failsafe} err={sensor_err}",
+                        flush=True,
+                    )
+                    last_logged_pwm = next_pwm
+                    last_log_time = now
+            applied_pwm = next_pwm
+            last_failsafe = failsafe
+
+            # 5. GPU CTGP thermal protection with duration debounce
+            hold_state = None
+            hold_err = None
+            if CTGP_HOLD_PATH.exists():
+                try:
+                    hold_state = CTGP_HOLD_PATH.read_text().strip().lower() in ("y", "1", "true")
+                    gpu_val = 0.0 if gpu_raw is None else gpu_raw
+                    target_hold = hold_state
+
+                    if failsafe:
+                        target_hold = True
+                        ctgp_over_since = None
+                        ctgp_under_since = None
+                    elif gpu_val > ctgp_cfg["hold_above_c"]:
+                        ctgp_under_since = None
+                        if ctgp_over_since is None:
+                            ctgp_over_since = now
+                        if now - ctgp_over_since >= ctgp_cfg["hold_delay_s"]:
+                            target_hold = True
+                    elif gpu_val < ctgp_cfg["resume_below_c"]:
+                        ctgp_over_since = None
+                        if not ready:
+                            # On initial startup, release boot thermal_hold immediately if GPU is cool
+                            target_hold = False
+                        else:
+                            if ctgp_under_since is None:
+                                ctgp_under_since = now
+                            if now - ctgp_under_since >= ctgp_cfg["resume_delay_s"]:
+                                target_hold = False
+                    else:
+                        ctgp_over_since = None
+                        ctgp_under_since = None
+
+                    if target_hold != hold_state:
+                        CTGP_HOLD_PATH.write_text("1\n" if target_hold else "0\n")
+                        hold_state = target_hold
+                        print(f"omen-hardware: CTGP thermal_hold={hold_state} (GPU={gpu_raw})", flush=True)
+                except Exception as exc:
+                    hold_err = str(exc)
+                    print(f"omen-hardware: CTGP hold error: {hold_err}", flush=True)
+
+            # 6. CPU RAPL / EPP / thermald sync
+            cpu_mgr.maybe_sync(now, resumed=resumed)
+
+            # 7. Publish runtime status JSON
+            record = {
+                "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "power_source": "AC" if ac_online else "DC",
+                "cpu_max_c": cpu_raw,
+                "cpu_ema_c": round(cpu_ema, 1) if cpu_ema is not None else None,
+                "cpu_eff_c": round(cpu_eff, 1) if cpu_eff is not None else None,
+                "gpu_c": gpu_raw,
+                "gpu_ema_c": round(gpu_ema, 1) if gpu_ema is not None else None,
+                "gpu_eff_c": round(gpu_eff, 1) if gpu_eff is not None else None,
+                "gpu_state": gpu_state,
+                "nvml_active": gpu_reader._inited,
+                "fan_mode": "failsafe-max" if failsafe else "manual-curve",
+                "pwm1_enable": int((hp / "pwm1_enable").read_text()),
+                "pwm1_cpu": round(pwm_cpu, 1),
+                "pwm1_gpu": round(pwm_gpu, 1),
+                "pwm1_target": target_pwm,
+                "pwm1_applied": applied_pwm,
+                "fan1_rpm": int((hp / "fan1_input").read_text()),
+                "fan2_rpm": int((hp / "fan2_input").read_text()),
+                "ctgp_thermal_hold": hold_state,
+                "ctgp_hold_error": hold_err,
+                "sensor_error": sensor_err,
+                "consecutive_sensor_errors": consec_fails,
+                "cpu_power": cpu_mgr.last_status,
+                "cpu_power_error": cpu_mgr.last_error,
+                "configuration": cfg,
+            }
+            STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = STATE_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(record, indent=2))
+            tmp.replace(STATE_PATH)
+
+            if not ready:
+                notify("READY=1\nSTATUS=OMEN smooth dual-curve fan, CTGP protection, and CPU power policy active")
+                ready = True
+            notify("WATCHDOG=1")
+
+            for _ in range(fan_cfg["poll_s"]):
+                if not running:
+                    break
+                time.sleep(1)
+    finally:
+        gpu_reader.shutdown()
+        restore_fan_safe(fan_cfg["safe_exit_pwm"])
+        if ctgp_loaded and CTGP_HOLD_PATH.exists():
+            run_cmd(["modprobe", "-r", "omen_ctgp"], check=False)
+
+
+if __name__ == "__main__":
+    main()

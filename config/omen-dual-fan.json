@@ -1,9 +1,0 @@
-{
-  "cpu_high_c": 78,
-  "gpu_high_c": 72,
-  "release_c": 65,
-  "release_hold_s": 20,
-  "poll_s": 2,
-  "gpu_ctgp_hold_above_c": 88,
-  "gpu_ctgp_resume_below_c": 78
-}

@@ -1,0 +1,51 @@
+{
+  "fan": {
+    "poll_s": 2,
+    "min_pwm": 100,
+    "safe_exit_pwm": 150,
+    "keepalive_s": 60,
+    "max_step_up": 35,
+    "max_step_down": 6,
+    "cpu_ema_up": 0.35,
+    "cpu_ema_down": 0.12,
+    "gpu_ema_up": 0.65,
+    "gpu_ema_down": 0.18,
+    "cpu_hysteresis_c": 3.0,
+    "gpu_hysteresis_c": 3.0,
+    "cpu_emergency_c": 95,
+    "gpu_emergency_c": 85,
+    "dc_temp_offset_c": 5,
+    "dc_max_pwm": 215,
+    "sensor_fail_threshold": 3,
+    "cpu_curve": [
+      [58, 100],
+      [70, 125],
+      [80, 170],
+      [87, 215],
+      [92, 240],
+      [96, 255]
+    ],
+    "gpu_curve": [
+      [52, 100],
+      [62, 125],
+      [70, 165],
+      [75, 205],
+      [80, 235],
+      [83, 255]
+    ]
+  },
+  "gpu_ctgp": {
+    "enabled": true,
+    "hold_above_c": 88,
+    "resume_below_c": 78,
+    "hold_delay_s": 6,
+    "resume_delay_s": 4
+  },
+  "cpu_power": {
+    "pl1_w": 75,
+    "pl2_w": 115,
+    "epp": "balance_performance",
+    "sync_interval_s": 6,
+    "thermald_audit_s": 60
+  }
+}
