@@ -19,15 +19,19 @@ class PackagingTests(unittest.TestCase):
             with patch.object(pkg, 'run', side_effect=AssertionError('staging must not execute a command')):
                 pkg.stage(dest)
             rows = json.loads((dest / 'payload-manifest.json').read_text())
-            self.assertGreater(len(rows), 20)
+            self.assertEqual(len(rows), 9)
             targets = {r['target'] for r in rows}
-            self.assertIn('/usr/local/libexec/omen-hardware', targets)
-            self.assertIn('/etc/omen-hardware.json', targets)
-            self.assertIn('/etc/systemd/system/omen-hardware.service', targets)
-            self.assertIn('/usr/local/lib/omen-fan-control/omen_gui.py', targets)
-            self.assertIn('/usr/local/lib/omen-fan-control/fan_curve_widget.py', targets)
-            self.assertIn('/usr/src/omen-ctgp-1.0/omen_ctgp.c', targets)
-            self.assertIn('/usr/src/hp-wmi-omen-1.0/hp-wmi.c', targets)
+            self.assertEqual(targets, {
+                '/usr/local/libexec/omen-hardware',
+                '/etc/omen-hardware.json',
+                '/etc/systemd/system/omen-hardware.service',
+                '/usr/src/hp-wmi-omen-1.0/hp-wmi.c',
+                '/usr/src/hp-wmi-omen-1.0/Makefile',
+                '/usr/src/hp-wmi-omen-1.0/dkms.conf',
+                '/usr/src/omen-ctgp-1.0/omen_ctgp.c',
+                '/usr/src/omen-ctgp-1.0/Makefile',
+                '/usr/src/omen-ctgp-1.0/dkms.conf',
+            })
             for row in rows:
                 file = dest / Path(row['target']).relative_to('/')
                 self.assertEqual(pkg.digest(file), row['sha256'])
@@ -50,11 +54,6 @@ class PackagingTests(unittest.TestCase):
             self.assertTrue(dest.is_absolute())
             self.assertNotIn('..', dest.parts)
             self.assertFalse(mode & 0o022)
-
-    def test_vendor_snapshot_is_exact(self):
-        snapshot = json.loads((ROOT / 'vendor/local-snapshot.json').read_text())
-        for row in snapshot['files']:
-            self.assertEqual(pkg.digest(ROOT / row['file']), row['sha256'])
 
     def test_uninstall_rejects_modified_file_before_any_system_action(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -97,8 +96,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_all_python_sources_parse_without_importing_hardware_code(self):
         import ast
-        paths = list((ROOT / 'vendor').rglob('*.py')) + list((ROOT / 'scripts').glob('*.py'))
-        paths += [ROOT / 'src/omen-hardware']
+        paths = list((ROOT / 'scripts').glob('*.py')) + list((ROOT / 'tests').glob('*.py')) + [ROOT / 'src/omen-hardware']
         for path in paths:
             ast.parse(path.read_text(), filename=str(path))
 

@@ -18,6 +18,10 @@
 - **CTGP thermal hold debounce & `nvidia-powerd` fix**: Added 6 s hold / 4 s resume duration
   debounce on GPU `>88 C` / `<78 C`; updated `nvidia-powerd.service` template with pure-iGPU
   guard and `LogLevelMax=warning` to silence JPAC log floods.
+- **Lean repository structure**: Removed obsolete `vendor/omen-fan-control/` snapshot,
+  legacy patches, and redundant split docs (preserved in v0.1.0 Git history `ca44fdc`),
+  keeping only live runtime code, DKMS modules, tests, licenses, and a single self-contained
+  `README.md` (53 -> 24 files; staged install payload 36 -> 9 core files).
 - **Installer, tests, and docs**: Updated `scripts/package.py`, expanded unit tests for
   curve/EMA/hysteresis/safety invariants, and rewrote `README.md` with empirical 8A1A
   calibration and 4-scheme benchmark findings.

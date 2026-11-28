@@ -1,7 +1,0 @@
---- upstream/dkms.conf
-+++ installed/dkms.conf
-@@ -4,3 +4,4 @@
- BUILT_MODULE_NAME[0]="hp-wmi"
- DEST_MODULE_LOCATION[0]="/updates"
- AUTOINSTALL="yes"
-+BUILD_EXCLUSIVE_KERNEL="^7\."

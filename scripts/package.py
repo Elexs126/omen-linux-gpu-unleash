@@ -58,13 +58,6 @@ def payload():
         (REPO / 'config/omen-hardware.json', Path('/etc/omen-hardware.json'), 0o644),
         (REPO / 'systemd/omen-hardware.service', Path('/etc/systemd/system/omen-hardware.service'), 0o644),
     ]
-    # Keep all original tracked fan-project files, including GUI, assets and history notes.
-    for source in sorted((REPO / 'vendor/omen-fan-control').rglob('*')):
-        if source.is_file():
-            rel = source.relative_to(REPO / 'vendor/omen-fan-control')
-            if '__pycache__' in rel.parts or rel.suffix == '.pyc':
-                continue
-            pairs.append((source, Path('/usr/local/lib/omen-fan-control') / rel, 0o755 if source.suffix == '.sh' else 0o644))
     for name, version, module, directory in MODULES:
         for filename in (['hp-wmi.c', 'Makefile', 'dkms.conf'] if name == 'hp-wmi-omen' else ['omen_ctgp.c', 'Makefile', 'dkms.conf']):
             pairs.append((REPO / directory / filename, Path('/usr/src') / f'{name}-{version}' / filename, 0o644))
@@ -185,7 +178,7 @@ def install(args):
         print('To install deliberately: sudo python3 scripts/package.py install --apply --accept-hardware-risk')
         return
     if not args.accept_hardware_risk:
-        raise RuntimeError('Installation requires --accept-hardware-risk; read README and docs/SAFETY.md')
+        raise RuntimeError('Installation requires --accept-hardware-risk; read README.md first')
     if os.geteuid() != 0:
         raise RuntimeError('Live installation requires root')
     if STATE.exists():
