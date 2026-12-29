@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Post-driver-upgrade silent Isaac Sim shader cache pre-compiler:
+# Writes directly into ~/.cache/ov/shaders/nv_shadercache (avoiding the --portable cache mismatch).
+
+set -euo pipefail
+
+find_isaac_dir() {
+  if [ -n "${ISAAC_SIM_DIR:-}" ]; then
+    printf '%s\n' "$ISAAC_SIM_DIR"
+    return 0
+  fi
+  local d
+  for d in "$HOME"/isaac-sim-standalone-* "$HOME"/.local/share/ov/pkg/isaac-sim-*; do
+    if [ -d "$d" ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+  printf '%s\n' "$HOME/isaac-sim-standalone-6.2.0-linux-x86_64"
+}
+
+detect_pcores() {
+  if [ -n "${OMEN_PCORES:-}" ]; then
+    printf '%s\n' "$OMEN_PCORES"
+  elif command -v pcore-run >/dev/null 2>&1; then
+    pcore-run --print-cpus 2>/dev/null || true
+  elif [ -r /sys/devices/cpu_core/cpus ]; then
+    tr -d '[:space:]' < /sys/devices/cpu_core/cpus
+    echo
+  fi
+}
+
+detect_threads() {
+  if [ -n "${OMEN_OMP_THREADS:-}" ]; then
+    printf '%s\n' "$OMEN_OMP_THREADS"
+  elif command -v pcore-run >/dev/null 2>&1; then
+    pcore-run --print-threads 2>/dev/null || nproc 2>/dev/null || echo 8
+  else
+    nproc 2>/dev/null || echo 8
+  fi
+}
+
+ISAAC="$(find_isaac_dir)"
+if [ ! -d "$ISAAC" ]; then
+  echo "错误：未找到 Isaac Sim 目录：$ISAAC（可通过 ISAAC_SIM_DIR 指定）" >&2
+  exit 1
+fi
+
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi >/dev/null 2>&1; then
+  echo "错误：未检测到 NVIDIA 独显，请先切到独显模式（sudo gpu-mode work）。" >&2
+  exit 1
+fi
+
+PCORES="$(detect_pcores)"
+THREADS="$(detect_threads)"
+
+export __NV_PRIME_RENDER_OFFLOAD="${__NV_PRIME_RENDER_OFFLOAD:-1}"
+export __NV_PRIME_RENDER_OFFLOAD_PROVIDER="${__NV_PRIME_RENDER_OFFLOAD_PROVIDER:-NVIDIA-G0}"
+export __GLX_VENDOR_LIBRARY_NAME="${__GLX_VENDOR_LIBRARY_NAME:-nvidia}"
+export __VK_LAYER_NV_optimus="${__VK_LAYER_NV_optimus:-NVIDIA_only}"
+export CUDA_CACHE_DISABLE=0
+export CUDA_CACHE_MAXSIZE=4294967296
+
+echo "[isaac-sim-warmup] 开始针对当前 NVIDIA 驱动静默预编译 Isaac Sim 着色器缓存（P核=${PCORES:-all}, threads=${THREADS}）..."
+mkdir -p "$HOME/.cache/ov"
+cd "$HOME/.cache/ov"
+
+CMD=(
+  "$ISAAC/kit/kit" "$ISAAC/apps/isaacsim.exp.full.kit"
+  --no-window
+  --ext-folder "$ISAAC/exts" --ext-folder "$ISAAC/apps"
+  --/persistent/renderer/startupMessageDisplayed=true
+  --/app/extensions/excluded/0=omni.kit.telemetry
+  --/isaac/startup/ros_bridge_extension=""
+  --/app/settings/persistent=0
+  --/app/settings/loadUserConfig=0
+  --/structuredLog/enable=0
+  --/app/hangDetector/enabled=0
+  --/crashreporter/skipOldDumpUpload=1
+  --/app/content/emptyStageOnStart=1
+  --/rtx/materialDb/syncLoads=1
+  --/omni/kit/plugin/syncUsdLoads=1
+  --/rtx/hydra/materialSyncLoads=1
+  --/app/asyncRendering=0
+  --/renderer/asyncInit=0
+  --/app/runLoops/main/rateLimitEnabled=0
+  --/app/quitAfter=50
+  --/app/fastShutdown=1
+  --/app/file/ignoreUnsavedStage=1
+  --/app/warmupMode=0
+  --/exts/omni.kit.registry.nucleus/registries/0/name=0
+  --/log/flushStandardStreamOutput=1
+  --/plugins/carb.tasking.plugin/threadCount="$THREADS"
+)
+
+if [ -n "$PCORES" ] && command -v taskset >/dev/null 2>&1; then
+  taskset -c "$PCORES" "${CMD[@]}"
+else
+  "${CMD[@]}"
+fi
+
+echo "[isaac-sim-warmup] 预热完成！缓存目录："
+du -sh "$HOME/.cache/ov/shaders/nv_shadercache" 2>/dev/null || true

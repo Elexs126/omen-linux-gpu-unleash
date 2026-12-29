@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=切换显卡：满血模式 (纯独显)
+Name[en]=GPU Mode: Work (Full dGPU)
+Comment=开启纯独显满血功耗与高性能计算稳态（需重启生效）
+Comment[en]=Switch to dedicated NVIDIA GPU full-power compute mode (reboot required)
+Exec=/usr/local/bin/gpu-mode work --gui
+Icon=/usr/local/share/icons/omen-linux-gpu-unleash/gpu-mode-work.png
+Terminal=false
+Categories=System;Settings;

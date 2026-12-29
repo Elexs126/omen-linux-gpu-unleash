@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Temporary GNOME display scale switcher using Mutter DisplayConfig D-Bus.
+
+Uses ApplyMonitorsConfig method=1 (Temporary), so ~/.config/monitors.xml is
+never overwritten and normal fractional scaling always survives crashes/reboots.
+Useful on X11 125%-175% fractional scaling where native 100% eliminates Xorg 2x
+framebuffer supersampling overhead during heavy 3D / CUDA / OpenGL / Vulkan workloads.
+"""
+
+import argparse
+import subprocess
+import sys
+
+BUS_NAME = "org.gnome.Mutter.DisplayConfig"
+OBJ_PATH = "/org/gnome/Mutter/DisplayConfig"
+
+
+def _load_gio():
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib  # noqa: E402
+
+    return Gio, GLib
+
+
+def get_proxy():
+    Gio, _ = _load_gio()
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return Gio.DBusProxy.new_sync(
+        bus,
+        Gio.DBusProxyFlags.NONE,
+        None,
+        BUS_NAME,
+        OBJ_PATH,
+        BUS_NAME,
+        None,
+    )
+
+
+def get_state(proxy):
+    Gio, _ = _load_gio()
+    state = proxy.call_sync("GetCurrentState", None, Gio.DBusCallFlags.NONE, -1, None)
+    return state.unpack()
+
+
+def get_text_scale() -> str:
+    try:
+        return subprocess.check_output(
+            ["gsettings", "get", "org.gnome.desktop.interface", "text-scaling-factor"],
+            text=True,
+        ).strip()
+    except Exception:
+        return "1.0"
+
+
+def set_text_scale(value: str) -> None:
+    subprocess.run(
+        ["gsettings", "set", "org.gnome.desktop.interface", "text-scaling-factor", str(value)],
+        check=False,
+    )
+
+
+def apply_scale(target_scale: float, method: int) -> bool:
+    Gio, GLib = _load_gio()
+    proxy = get_proxy()
+    serial, monitors, logical_monitors, props = get_state(proxy)
+
+    if len(logical_monitors) != 1 or len(logical_monitors[0][5]) != 1:
+        phys_cnt = sum(len(lm[5]) for lm in logical_monitors)
+        print(
+            f"[gnome-temp-scale] 检测到 {len(logical_monitors)} 个逻辑显示器 / {phys_cnt} 个物理显示器（非单屏），"
+            "为避免破坏多屏或镜像布局，跳过自动缩放切换。",
+            file=sys.stderr,
+        )
+        return False
+
+    conn_info = {}
+    for (conn, _vendor, _product, _serial_s), modes, _mprops in monitors:
+        for mode_id, _w, _h, _rr, _pref_scale, sup_scales, mode_props in modes:
+            if mode_props.get("is-current"):
+                conn_info[conn] = (mode_id, sup_scales)
+                break
+
+    x, y, _cur_scale, transform, primary, mons, _lprops = logical_monitors[0]
+    mon_list = []
+    chosen_scale = target_scale
+    for conn, _v, _p, _s in mons:
+        if conn not in conn_info:
+            print(f"[gnome-temp-scale] 未找到显示器 {conn} 当前模式，跳过。", file=sys.stderr)
+            return False
+        mode_id, sup_scales = conn_info[conn]
+        chosen_scale = min(sup_scales, key=lambda s: abs(s - target_scale))
+        if abs(chosen_scale - target_scale) > 0.05:
+            print(
+                f"[gnome-temp-scale] 显示器 {conn} 不支持接近 {target_scale} 的缩放"
+                f"（最近值 {chosen_scale}），跳过。",
+                file=sys.stderr,
+            )
+            return False
+        mon_list.append((conn, mode_id, {}))
+
+    new_logical = [(x, y, float(chosen_scale), transform, primary, mon_list)]
+    cfg_props = {}
+    if "layout-mode" in props:
+        cfg_props["layout-mode"] = GLib.Variant("u", props["layout-mode"])
+
+    args = GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, method, new_logical, cfg_props))
+    proxy.call_sync("ApplyMonitorsConfig", args, Gio.DBusCallFlags.NONE, -1, None)
+    return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Temporary GNOME X11/Wayland display scale helper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Print current scale and text-scaling-factor")
+
+    p_verify = sub.add_parser("verify", help="Dry-run verify target scale (no screen change)")
+    p_verify.add_argument("scale", type=float)
+
+    p_set = sub.add_parser("set", help="Temporarily set monitor scale (method=1)")
+    p_set.add_argument("scale", type=float)
+    p_set.add_argument("--text-scale", default=None, help="Optional GNOME text-scaling-factor")
+
+    args = parser.parse_args()
+
+    if args.cmd == "status":
+        proxy = get_proxy()
+        _serial, _monitors, logical_monitors, _props = get_state(proxy)
+        scale = logical_monitors[0][2] if logical_monitors else 1.0
+        print(f"scale={scale}")
+        print(f"text_scale={get_text_scale()}")
+        print(f"monitors={sum(len(lm[5]) for lm in logical_monitors)}")
+        return 0
+
+    if args.cmd == "verify":
+        ok = apply_scale(args.scale, method=0)
+        if ok:
+            print(f"VERIFY OK: target_scale={args.scale}")
+            return 0
+        return 1
+
+    if args.cmd == "set":
+        ok = apply_scale(args.scale, method=1)
+        if ok and args.text_scale is not None:
+            set_text_scale(args.text_scale)
+        return 0 if ok else 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

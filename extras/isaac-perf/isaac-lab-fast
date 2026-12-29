@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Zero-modification IsaacLab 3.x fast launcher (designed for both TTY3 train-mode and desktop):
+# - Exports persistent CUDA / Warp / Triton / TorchInductor caches and optimal OpenMP thread count
+# - Auto-pins to Intel hybrid P-cores to avoid spilling onto slower E-cores
+
+set -euo pipefail
+
+ISAACLAB_DIR="${ISAACLAB_DIR:-$HOME/IsaacLab}"
+
+detect_pcores() {
+  if [ -n "${OMEN_PCORES:-}" ]; then
+    printf '%s\n' "$OMEN_PCORES"
+  elif command -v pcore-run >/dev/null 2>&1; then
+    pcore-run --print-cpus 2>/dev/null || true
+  elif [ -r /sys/devices/cpu_core/cpus ]; then
+    tr -d '[:space:]' < /sys/devices/cpu_core/cpus
+    echo
+  fi
+}
+
+detect_threads() {
+  if [ -n "${OMEN_OMP_THREADS:-}" ]; then
+    printf '%s\n' "$OMEN_OMP_THREADS"
+  elif command -v pcore-run >/dev/null 2>&1; then
+    pcore-run --print-threads 2>/dev/null || nproc 2>/dev/null || echo 8
+  else
+    nproc 2>/dev/null || echo 8
+  fi
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ] || [ $# -eq 0 ]; then
+  cat <<'EOF'
+Usage: isaac-lab-fast [--offline] <isaaclab args...>
+
+Examples:
+  isaac-lab-fast train --rl_library rsl_rl --task Isaac-Cartpole-Direct
+  isaac-lab-fast --offline train --rl_library rsl_rl --task <TASK>
+  isaac-lab-fast -p scripts/reinforcement_learning/rsl_rl/train.py --task <TASK> --headless
+
+Notes:
+  - Auto-pins to Intel hybrid P-cores and runs 'uv run --no-sync isaaclab ...' in $ISAACLAB_DIR (default ~/IsaacLab)
+  - IsaacLab 3.x 'train' is headless by default (pass --visualizer <name> for GUI)
+  - Pass --offline as the first flag for offline training in TTY3 train-mode
+EOF
+  exit 0
+fi
+
+if [ ! -d "$ISAACLAB_DIR" ]; then
+  echo "Error: IsaacLab directory not found: $ISAACLAB_DIR (override with ISAACLAB_DIR)" >&2
+  exit 1
+fi
+
+UV_FLAGS=(--no-sync)
+if [ "${1:-}" = "--offline" ]; then
+  UV_FLAGS=(--offline --no-sync)
+  shift
+fi
+
+PCORES="$(detect_pcores)"
+THREADS="$(detect_threads)"
+
+export CUDA_MODULE_LOADING=LAZY
+export CUDA_CACHE_DISABLE=0
+export CUDA_CACHE_MAXSIZE=4294967296
+export WARP_CACHE_PATH="$HOME/.cache/warp"
+export TORCHINDUCTOR_CACHE_DIR="$HOME/.cache/torchinductor"
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+export TRITON_CACHE_DIR="$HOME/.cache/triton"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$THREADS}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$THREADS}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$THREADS}"
+export ISAACLAB_DISABLE_LIVE_PLOTS="${ISAACLAB_DISABLE_LIVE_PLOTS:-1}"
+
+# Resolve relative paths (including key=val) existing in caller's cwd without dereferencing symlinks
+RESOLVED_ARGS=()
+for arg in "$@"; do
+  if [[ "$arg" == *=* ]]; then
+    _k="${arg%%=*}"
+    _v="${arg#*=}"
+    if [[ -n "$_v" && "$_v" != *"://"* && "$_v" != /* ]] \
+       && { [[ "$_v" == */* ]] || [[ -f "$_v" && "$_v" == *.* ]]; } \
+       && [ -e "$_v" ]; then
+      RESOLVED_ARGS+=("${_k}=$(realpath -s "$_v")")
+      continue
+    fi
+  fi
+  if [[ "$arg" != -* && "$arg" != *"://"* && "$arg" != /* ]] \
+     && { [[ "$arg" == */* ]] || [[ -f "$arg" && "$arg" == *.* ]]; } \
+     && [ -e "$arg" ]; then
+    RESOLVED_ARGS+=("$(realpath -s "$arg")")
+  else
+    RESOLVED_ARGS+=("$arg")
+  fi
+done
+
+cd "$ISAACLAB_DIR"
+if [ -n "$PCORES" ] && command -v taskset >/dev/null 2>&1; then
+  exec taskset -c "$PCORES" uv run "${UV_FLAGS[@]}" isaaclab "${RESOLVED_ARGS[@]}"
+else
+  exec uv run "${UV_FLAGS[@]}" isaaclab "${RESOLVED_ARGS[@]}"
+fi

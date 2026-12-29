@@ -1,0 +1,77 @@
+name: release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v0.3.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify tests, staging, and release hygiene
+        run: |
+          bash -n tools/gpu-mode tools/pcore-run tools/train-mode.sh systemd/profile.d/omen-train-mode.sh \
+            extras/isaac-perf/isaac-sim-fast extras/isaac-perf/isaac-lab-fast extras/isaac-perf/isaac-sim-warmup
+          sh -n systemd/profile.d/omen-train-mode.sh
+          python -m unittest discover -s tests -v
+          python scripts/package.py stage /tmp/omen-stage-release --profile full --with-isaac
+          python scripts/check_release.py
+      - name: Build release archive and checksums
+        id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          REPO_VERSION="$(cat VERSION | tr -d '[:space:]')"
+          if [ "$VERSION" != "$REPO_VERSION" ]; then
+            echo "Tag version ($VERSION) does not match VERSION file ($REPO_VERSION)" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          ARCHIVE="omen-linux-gpu-unleash-${TAG}.tar.gz"
+          git archive --format=tar.gz --prefix="omen-linux-gpu-unleash-${VERSION}/" "$TAG" -o "dist/${ARCHIVE}"
+          (cd dist && sha256sum "${ARCHIVE}" > SHA256SUMS.txt)
+          python3 - "$VERSION" <<'PY' > dist/RELEASE_NOTES.md
+          import re, sys
+          from pathlib import Path
+
+          ver = sys.argv[1]
+          text = Path('CHANGELOG.md').read_text(encoding='utf-8')
+          m = re.search(rf'^## {re.escape(ver)}\b.*?(?=^## |\Z)', text, re.M | re.S)
+          if m:
+              print(m.group(0).strip())
+          else:
+              print(f'## OMEN Linux GPU Unleash v{ver}')
+          PY
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "archive=dist/${ARCHIVE}" >> "$GITHUB_OUTPUT"
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          ARCHIVE: ${{ steps.pkg.outputs.archive }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file dist/RELEASE_NOTES.md
+            gh release upload "$TAG" "$ARCHIVE" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$ARCHIVE" dist/SHA256SUMS.txt \
+              --title "OMEN Linux GPU Unleash ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

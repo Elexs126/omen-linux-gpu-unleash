@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=切换显卡：省电模式 (纯核显)
+Name[en]=GPU Mode: Eco (Pure iGPU)
+Comment=彻底关闭独显、纯核显省电静音（需重启生效）
+Comment[en]=Power off dGPU and switch to pure iGPU silent power-saving mode (reboot required)
+Exec=/usr/local/bin/gpu-mode eco --gui
+Icon=/usr/local/share/icons/omen-linux-gpu-unleash/gpu-mode-eco.png
+Terminal=false
+Categories=System;Settings;

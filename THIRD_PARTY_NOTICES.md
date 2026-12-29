@@ -14,8 +14,14 @@
   are preserved intact inside `kernel/hp-wmi-omen/hp-wmi.c`.
 - Historical full GUI/CLI snapshot of v0.1.0 remains accessible in Git history (`ca44fdc`).
 
-## External Runtime Dependencies
+## External Runtime Dependencies & Optional Integrations
 
-NVIDIA's proprietary/open Linux driver (`libnvidia-ml.so.1`, `nvidia-powerd`),
-Intel `thermald`, Linux kernel headers, DKMS, systemd, and Python 3 are external
-OS dependencies and are not redistributed in this repository.
+NVIDIA's proprietary/open Linux driver (`libnvidia-ml.so.1`, `nvidia-powerd`,
+`nvidia-persistenced`), NVIDIA Container Toolkit (`nvidia-cdi-refresh`),
+`nvidia-prime` (`prime-select`), `zenity`, `irqbalance`, Intel `thermald`,
+GNOME Mutter D-Bus (`org.gnome.Mutter.DisplayConfig`), NVIDIA Isaac Sim / IsaacLab,
+Linux kernel headers, DKMS, systemd, and Python 3 are external OS or user-installed
+dependencies and are not redistributed in this repository.
+
+Optional third-party kernel modules such as `gpu_unlock` are detected read-only by
+`gpu-mode status` if installed by the user and are not bundled or redistributed here.

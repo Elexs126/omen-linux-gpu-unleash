@@ -10,7 +10,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m unittest discover -s tests -v
-      - run: python scripts/package.py stage /tmp/omen-stage
-      - run: python scripts/check_release.py
-      - run: git diff --exit-code
+      - name: Shell syntax checks
+        run: |
+          bash -n tools/gpu-mode tools/pcore-run tools/train-mode.sh systemd/profile.d/omen-train-mode.sh \
+            extras/isaac-perf/isaac-sim-fast extras/isaac-perf/isaac-lab-fast extras/isaac-perf/isaac-sim-warmup
+          sh -n systemd/profile.d/omen-train-mode.sh
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Stage all profiles
+        run: |
+          python scripts/package.py stage /tmp/omen-stage-full
+          python scripts/package.py stage /tmp/omen-stage-core --profile core
+          python scripts/package.py stage /tmp/omen-stage-toolkit --profile toolkit --with-isaac
+      - name: Release hygiene
+        run: python scripts/check_release.py
+      - name: Clean working tree
+        run: git diff --exit-code

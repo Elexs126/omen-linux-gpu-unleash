@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Intel Hybrid CPU P-Core Affinity & Thread Launcher
+# Automatically detects P-cores via /sys/devices/cpu_core/cpus (Alder Lake / Raptor Lake / Meteor Lake+)
+# and falls back cleanly on homogeneous (non-hybrid) CPUs.
+set -euo pipefail
+
+SYS_PCORE="${OMEN_SYS_PCORE_PATH:-/sys/devices/cpu_core/cpus}"
+SYS_ECORE="${OMEN_SYS_ECORE_PATH:-/sys/devices/cpu_atom/cpus}"
+SYS_CPU_BASE="${OMEN_SYS_CPU_BASE:-/sys/devices/system/cpu}"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  pcore-run --info                        Show detected CPU hybrid topology and recommended irqbalance config
+  pcore-run --print-cpus                  Print detected P-core cpulist (empty if non-hybrid)
+  pcore-run --print-ecores                Print detected E-core cpulist (empty if non-hybrid)
+  pcore-run --print-threads               Print recommended physical P-core thread count
+  pcore-run [--threads N] [--] <cmd...>   Run <cmd> pinned to P-cores with tuned OMP/MKL/OpenBLAS threads
+
+Environment overrides:
+  OMEN_PCORES       Explicit cpulist for taskset (e.g. "0-15")
+  OMEN_OMP_THREADS  Explicit thread count for OMP/MKL/OPENBLAS
+EOF
+}
+
+expand_cpulist() {
+    local list="$1"
+    local part a b i
+    IFS=',' read -ra parts <<< "$list"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        if [[ "$part" == *-* ]]; then
+            a="${part%-*}"
+            b="${part#*-}"
+            for ((i = a; i <= b; i++)); do
+                echo "$i"
+            done
+        else
+            echo "$part"
+        fi
+    done
+}
+
+detect_pcores() {
+    if [ -n "${OMEN_PCORES:-}" ]; then
+        printf '%s\n' "$OMEN_PCORES"
+        return 0
+    fi
+    if [ -r "$SYS_PCORE" ]; then
+        tr -d '[:space:]' < "$SYS_PCORE"
+        echo
+        return 0
+    fi
+    return 0
+}
+
+detect_ecores() {
+    if [ -r "$SYS_ECORE" ]; then
+        tr -d '[:space:]' < "$SYS_ECORE"
+        echo
+        return 0
+    fi
+    return 0
+}
+
+count_physical_cores_for_list() {
+    local list="$1"
+    local c pkg cid seen="" count=0 logical=0
+    while IFS= read -r c; do
+        [ -n "$c" ] || continue
+        logical=$((logical + 1))
+        if [ -r "$SYS_CPU_BASE/cpu${c}/topology/core_id" ]; then
+            pkg="0"
+            [ -r "$SYS_CPU_BASE/cpu${c}/topology/physical_package_id" ] \
+                && pkg="$(cat "$SYS_CPU_BASE/cpu${c}/topology/physical_package_id" 2>/dev/null || echo 0)"
+            cid="$(cat "$SYS_CPU_BASE/cpu${c}/topology/core_id" 2>/dev/null || echo "$c")"
+            local key=":${pkg}-${cid}:"
+            if [[ "$seen" != *"$key"* ]]; then
+                seen="${seen}${key}"
+                count=$((count + 1))
+            fi
+        fi
+    done < <(expand_cpulist "$list")
+
+    if [ "$count" -gt 0 ]; then
+        echo "$count"
+    elif [ "$logical" -gt 0 ]; then
+        echo "$logical"
+    else
+        nproc 2>/dev/null || echo 4
+    fi
+}
+
+detect_threads() {
+    if [ -n "${OMEN_OMP_THREADS:-}" ]; then
+        printf '%s\n' "$OMEN_OMP_THREADS"
+        return 0
+    fi
+    local pcores
+    pcores="$(detect_pcores)"
+    if [ -n "$pcores" ]; then
+        count_physical_cores_for_list "$pcores"
+        return 0
+    fi
+    if [ -r "$SYS_CPU_BASE/online" ]; then
+        count_physical_cores_for_list "$(tr -d '[:space:]' < "$SYS_CPU_BASE/online")"
+        return 0
+    fi
+    nproc 2>/dev/null || echo 4
+}
+
+show_info() {
+    local pcores ecores threads
+    pcores="$(detect_pcores)"
+    ecores="$(detect_ecores)"
+    threads="$(detect_threads)"
+    if [ -n "$pcores" ]; then
+        echo "topology=hybrid"
+        echo "p_cores=${pcores}"
+        echo "e_cores=${ecores:-none}"
+        echo "physical_p_cores=${threads}"
+        if [ -n "$ecores" ]; then
+            echo "recommended_irqbalance_banned=${ecores}"
+        fi
+    else
+        echo "topology=homogeneous"
+        echo "p_cores=all"
+        echo "e_cores=none"
+        echo "physical_cores=${threads}"
+    fi
+}
+
+THREADS_ARG=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --info)
+            show_info
+            exit 0
+            ;;
+        --print-cpus)
+            detect_pcores
+            exit 0
+            ;;
+        --print-ecores)
+            detect_ecores
+            exit 0
+            ;;
+        --print-threads)
+            detect_threads
+            exit 0
+            ;;
+        --threads)
+            THREADS_ARG="${2:?missing value for --threads}"
+            if ! [[ "$THREADS_ARG" =~ ^[1-9][0-9]*$ ]]; then
+                echo "Error: invalid --threads value '$THREADS_ARG'" >&2
+                exit 2
+            fi
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            echo "Error: unknown option '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ $# -eq 0 ]; then
+    usage >&2
+    exit 2
+fi
+
+PCORES="$(detect_pcores)"
+if [ -n "$THREADS_ARG" ]; then
+    export OMP_NUM_THREADS="$THREADS_ARG"
+    export MKL_NUM_THREADS="$THREADS_ARG"
+    export OPENBLAS_NUM_THREADS="$THREADS_ARG"
+else
+    THREADS="$(detect_threads)"
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$THREADS}"
+    export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$THREADS}"
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$THREADS}"
+fi
+
+if [ -n "$PCORES" ] && command -v taskset >/dev/null 2>&1; then
+    exec taskset -c "$PCORES" "$@"
+else
+    exec "$@"
+fi

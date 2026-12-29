@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.3.0 — 2026-12-29
+
+- **Mode Switch #1 — GPU Power Mode (`tools/gpu-mode`)**:
+  - Added one-click hybrid GPU mode switcher between full dedicated GPU (`work`), pure iGPU
+    power-saving (`eco`), and PRIME `on-demand`, with both CLI and Zenity GUI (`--gui`) support.
+  - Added smart `sudo` / `pkexec` privilege escalation for graphical `.desktop` launchers so
+    non-NOPASSWD Ubuntu users get a native Polkit password prompt.
+  - Added custom 512×512 `gpu-mode-eco.png` and `gpu-mode-work.png` desktop icons, sanitized
+    `.desktop` launchers, and `nvidia-cdi-refresh.{service,path}.d/10-skip-when-igpu.conf`
+    drop-ins so pure-iGPU mode produces zero NVIDIA Container Toolkit errors.
+  - Enhanced `gpu-mode status` to report live GPU power/limit/temp/P-state/persistence mode,
+    `omen_ctgp` state, and optional third-party `gpu_unlock` module presence.
+- **Mode Switch #2 — Headless Pure-Compute Mode (`tools/train-mode.sh`)**:
+  - Added `train-mode` / `desktop-mode` helpers (auto-loaded in interactive bash login shells
+    via `/etc/profile.d/omen-train-mode.sh`) to shut down `display-manager` from TTY3, reclaim
+    100% of VRAM/GPU cycles, and restore the graphical login screen afterward.
+  - Added RTD3 D3cold anti-relock protection (ensures `nvidia-persistenced` is running and
+    temporarily forces PCI `power/control=on`, restoring original state in `desktop-mode`),
+    double `chvt` VT focus retention, dynamic P-core thread detection, and pure-ASCII TTY output.
+- **CPU / GPU / PCIe System Compute Tuning**:
+  - Added `tools/pcore-run`: automatic Intel hybrid P-core affinity (`taskset`) and physical
+    P-core `OMP/MKL/OPENBLAS` thread launcher via `/sys/devices/cpu_core/cpus`, with graceful
+    homogeneous CPU fallback and `--info` topology/irqbalance advisor.
+  - Added `systemd/nvidia-persistenced.service.d/99-persistence-mode.conf` (pure-iGPU safe)
+    and `tuning/99-compute-opt.conf` (`vm.swappiness=10`, `fs.inotify.max_user_watches=524288`),
+    plus reference `tuning/nvidia-kms-suspend.conf`.
+  - Added `tools/gnome-temp-scale` (Mutter D-Bus `method=1` temporary 100% native display scale
+    switcher without modifying `monitors.xml`).
+  - Documented GRUB `iommu=pt` (+62% PCIe 4.0 x16 DMA bandwidth recovery, 24.0–25.9 GB/s),
+    `irqbalance` E-core exclusion, and NVIDIA `620.xx` / Kernel `7.0.0-56` empirical benchmarks.
+- **Optional Robotics/Sim Compute Launchers (`extras/isaac-perf/`)**:
+  - Added generalized, zero-modification `isaac-sim-fast`, `isaac-lab-fast`, and
+    `isaac-sim-warmup` launchers (installable via `--with-isaac`) with automatic P-core
+    detection, temporary 100% scale with multi-instance lock & crash self-heal, and shader warmup.
+- **Modular Installer Profiles & Automated GitHub Releases**:
+  - Upgraded `scripts/package.py` with `--profile full|core|toolkit` and `--with-isaac`, so
+    other Intel + NVIDIA hybrid Linux laptops can install the board-agnostic toolkit cleanly
+    while keeping `HP 8A1A + Linux 7.x` strictly enforced for `core`/`full`.
+  - Upgraded `doctor` with non-blocking advisory checks (`iommu=pt`, `irqbalance` E-core ban,
+    GPU persistence mode, `prime-select`/`zenity`, compute sysctl).
+  - Added `.github/workflows/release.yml` for automated verified tarball + SHA256SUMS GitHub
+    Releases on `v*` tags, expanded `scripts/check_release.py`, and added `tests/test_tools.py`.
+
 ## 0.2.0 — 2026-11-28
 
 - **Unified 5-into-1 architecture**: Replaced `omen-fan-control`, `omen-power-policy`,

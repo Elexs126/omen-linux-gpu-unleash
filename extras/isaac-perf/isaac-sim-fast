@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Zero-modification Isaac Sim 6.x fast launcher:
+# - Temporarily switches GNOME 125%-175% X11 fractional scaling to native 100% + readable text scale,
+#   and atomically restores original scaling on exit (multi-instance safe + crash self-healing)
+# - Pins execution to Intel hybrid P-cores automatically via pcore-run / sysfs
+# - Configures PRIME offload, CUDA/Warp persistent cache, telemetry off, 60 Hz default cap, optional ROS2
+
+set -euo pipefail
+
+find_isaac_dir() {
+  if [ -n "${ISAAC_SIM_DIR:-}" ]; then
+    printf '%s\n' "$ISAAC_SIM_DIR"
+    return 0
+  fi
+  local d
+  for d in "$HOME"/isaac-sim-standalone-* "$HOME"/.local/share/ov/pkg/isaac-sim-*; do
+    if [ -d "$d" ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+  printf '%s\n' "$HOME/isaac-sim-standalone-6.2.0-linux-x86_64"
+}
+
+detect_pcores() {
+  if [ -n "${OMEN_PCORES:-}" ]; then
+    printf '%s\n' "$OMEN_PCORES"
+  elif command -v pcore-run >/dev/null 2>&1; then
+    pcore-run --print-cpus 2>/dev/null || true
+  elif [ -r /sys/devices/cpu_core/cpus ]; then
+    tr -d '[:space:]' < /sys/devices/cpu_core/cpus
+    echo
+  fi
+}
+
+detect_threads() {
+  if [ -n "${OMEN_OMP_THREADS:-}" ]; then
+    printf '%s\n' "$OMEN_OMP_THREADS"
+  elif command -v pcore-run >/dev/null 2>&1; then
+    pcore-run --print-threads 2>/dev/null || nproc 2>/dev/null || echo 8
+  else
+    nproc 2>/dev/null || echo 8
+  fi
+}
+
+ISAAC_DIR="$(find_isaac_dir)"
+MODE="full"
+KEEP_SCALE=0
+WITH_ROS=0
+FPS_LIMIT="60"
+TEMP_TEXT_SCALE="1.35"
+EXTRA_ARGS=()
+
+usage() {
+  cat <<'EOF'
+用法: isaac-sim-fast [选项] [-- 透传给 Isaac Sim 的额外参数]
+
+选项:
+  --mode full|fabric|newton|base   启动配置（默认: full）
+  --keep-scale                     保持当前桌面缩放，不临时切回 100%
+  --text-scale <数值>              临时 100% 缩放期间的字体倍率（默认: 1.35）
+  --with-ros                       保留 ROS 2 环境与 isaacsim.ros2.bridge（默认关闭以提速）
+  --fps-limit 60|120|off|<Hz>      主循环帧率上限（默认: 60，避免无上限空转吃满 CPU/X11）
+  -h, --help                       显示此帮助
+
+环境变量:
+  ISAAC_SIM_DIR     指定 Isaac Sim 安装目录（默认自动探测 ~/isaac-sim-standalone-*）
+  OMEN_PCORES       显式指定 P 核 cpulist（默认自动从 /sys/devices/cpu_core/cpus 探测）
+  OMEN_OMP_THREADS  显式指定 OpenMP/MKL 线程数（默认自动匹配物理 P 核数）
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode)
+      MODE="${2:?缺少 --mode 参数}"
+      shift 2
+      ;;
+    --keep-scale)
+      KEEP_SCALE=1
+      shift
+      ;;
+    --text-scale)
+      TEMP_TEXT_SCALE="${2:?缺少 --text-scale 参数}"
+      shift 2
+      ;;
+    --with-ros)
+      WITH_ROS=1
+      shift
+      ;;
+    --fps-limit)
+      FPS_LIMIT="${2:?缺少 --fps-limit 参数}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      EXTRA_ARGS+=("$@")
+      break
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ ! -d "$ISAAC_DIR" ]; then
+  echo "错误：未找到 Isaac Sim 目录：$ISAAC_DIR（可通过 ISAAC_SIM_DIR 指定）" >&2
+  exit 1
+fi
+
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi >/dev/null 2>&1; then
+  echo "错误：未检测到 NVIDIA 独显（如处于纯核显省电模式，请先执行 sudo gpu-mode work 并重启）。" >&2
+  exit 1
+fi
+
+case "$MODE" in
+  full|fabric|newton|base) ;;
+  *)
+    echo "错误：未知 --mode '$MODE'（支持 full|fabric|newton|base）" >&2
+    exit 1
+    ;;
+esac
+if [ "$FPS_LIMIT" != "off" ] && ! [[ "$FPS_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "错误：无效 --fps-limit '$FPS_LIMIT'（需为正整数或 off）" >&2
+  exit 1
+fi
+
+STATE_LOCK="$HOME/.cache/ov/isaac-sim-fast.scale.lock"
+SCALE_STATE_DIR="$HOME/.cache/ov/isaac-sim-fast.scale.d"
+SCALE_REGISTERED=0
+CLEANED_UP=0
+
+lock_state() {
+  mkdir -p "$HOME/.cache/ov"
+  exec 9>"$STATE_LOCK"
+  flock -x 9
+}
+
+unlock_state() {
+  flock -u 9 2>/dev/null || true
+  exec 9>&- 2>/dev/null || true
+}
+
+is_live_isaac_sim_fast_pid() {
+  local pid="$1"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
+    && awk -v RS='\0' '
+      NR==1 { a1=$0; if (a1 ~ /(^|\/)isaac-sim-fast$/) ok=1 }
+      NR==2 && a1 ~ /(^|\/)(bash|sh|env)$/ && $0 ~ /(^|\/)isaac-sim-fast$/ { ok=1 }
+      NR==3 && a1 ~ /(^|\/)env$/ && $0 ~ /(^|\/)isaac-sim-fast$/ { ok=1 }
+      END { exit !ok }
+    ' "/proc/$pid/cmdline" 2>/dev/null
+}
+
+has_live_holders() {
+  local dir="$1" f pid
+  for f in "$dir"/pid.*; do
+    [ -e "$f" ] || continue
+    pid="${f##*.}"
+    if is_live_isaac_sim_fast_pid "$pid"; then
+      return 0
+    fi
+    rm -f "$f"
+  done
+  return 1
+}
+
+restore_scale_if_needed() {
+  [ -d "$SCALE_STATE_DIR" ] || return 0
+  if has_live_holders "$SCALE_STATE_DIR"; then
+    return 0
+  fi
+  local orig_scale orig_text
+  orig_scale="$(cat "$SCALE_STATE_DIR/orig_scale" 2>/dev/null || true)"
+  orig_text="$(cat "$SCALE_STATE_DIR/orig_text_scale" 2>/dev/null || true)"
+  if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    if [ -n "$orig_scale" ] && command -v gnome-temp-scale >/dev/null 2>&1; then
+      echo "[isaac-sim-fast] 正在恢复桌面缩放 (${orig_scale}) 与字体倍率 (${orig_text:-1.0})..."
+      if ! gnome-temp-scale set "$orig_scale" --text-scale "${orig_text:-1.0}"; then
+        if [ -n "$orig_text" ] && command -v gsettings >/dev/null 2>&1; then
+          gsettings set org.gnome.desktop.interface text-scaling-factor "$orig_text" || true
+        fi
+      fi
+    elif [ -n "$orig_text" ] && command -v gsettings >/dev/null 2>&1; then
+      gsettings set org.gnome.desktop.interface text-scaling-factor "$orig_text" || true
+    fi
+    rm -rf "$SCALE_STATE_DIR"
+  fi
+}
+
+cleanup() {
+  if [ "$CLEANED_UP" -eq 1 ]; then
+    return 0
+  fi
+  CLEANED_UP=1
+  lock_state
+  if [ "$SCALE_REGISTERED" -eq 1 ]; then
+    rm -f "$SCALE_STATE_DIR/pid.$$"
+    restore_scale_if_needed
+  fi
+  unlock_state
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Self-heal stale scale state before launch, then switch to native 100% scale if applicable
+lock_state
+restore_scale_if_needed
+SCALE_JUST_SET=0
+if [ "$KEEP_SCALE" -eq 0 ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; } && command -v gnome-temp-scale >/dev/null 2>&1; then
+  if [ -d "$SCALE_STATE_DIR" ] && has_live_holders "$SCALE_STATE_DIR"; then
+    touch "$SCALE_STATE_DIR/pid.$$"
+    SCALE_REGISTERED=1
+  elif status_out="$(gnome-temp-scale status 2>/dev/null)"; then
+    ORIG_SCALE="$(printf '%s\n' "$status_out" | awk -F= '/^scale=/{print $2}')"
+    ORIG_TEXT_SCALE="$(printf '%s\n' "$status_out" | awk -F= '/^text_scale=/{print $2}')"
+    MON_CNT="$(printf '%s\n' "$status_out" | awk -F= '/^monitors=/{print $2}')"
+    if [ "${MON_CNT:-0}" -eq 1 ] && awk -v s="${ORIG_SCALE:-1.0}" 'BEGIN{exit !(s > 1.05)}'; then
+      mkdir -p "$SCALE_STATE_DIR"
+      printf '%s\n' "$ORIG_SCALE" > "$SCALE_STATE_DIR/orig_scale"
+      printf '%s\n' "${ORIG_TEXT_SCALE:-1.0}" > "$SCALE_STATE_DIR/orig_text_scale"
+      touch "$SCALE_STATE_DIR/pid.$$"
+      SCALE_REGISTERED=1
+      echo "[isaac-sim-fast] 临时将桌面缩放从 ${ORIG_SCALE} 切至原生 100%，退出后自动恢复..."
+      if gnome-temp-scale set 1.0 --text-scale "$TEMP_TEXT_SCALE"; then
+        SCALE_JUST_SET=1
+      else
+        rm -f "$SCALE_STATE_DIR/pid.$$"
+        rm -rf "$SCALE_STATE_DIR"
+        SCALE_REGISTERED=0
+      fi
+    fi
+  fi
+fi
+
+unlock_state
+[ "$SCALE_JUST_SET" -eq 1 ] && sleep 0.5
+
+PCORES="$(detect_pcores)"
+THREADS="$(detect_threads)"
+
+# External runtime environment (never modifies Isaac Sim files)
+export __NV_PRIME_RENDER_OFFLOAD="${__NV_PRIME_RENDER_OFFLOAD:-1}"
+export __NV_PRIME_RENDER_OFFLOAD_PROVIDER="${__NV_PRIME_RENDER_OFFLOAD_PROVIDER:-NVIDIA-G0}"
+export __GLX_VENDOR_LIBRARY_NAME="${__GLX_VENDOR_LIBRARY_NAME:-nvidia}"
+export __VK_LAYER_NV_optimus="${__VK_LAYER_NV_optimus:-NVIDIA_only}"
+export CUDA_MODULE_LOADING=LAZY
+export CUDA_CACHE_DISABLE=0
+export CUDA_CACHE_MAXSIZE=4294967296
+export WARP_CACHE_PATH="$HOME/.cache/warp"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$THREADS}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$THREADS}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$THREADS}"
+
+KIT_ARGS=(
+  "--/app/extensions/excluded/0=omni.kit.telemetry"
+  "--/structuredLog/enable=0"
+  "--/telemetry/enableAnonymousData=false"
+  "--/telemetry/enableAnonymousAppName=false"
+)
+
+if [ "$FPS_LIMIT" = "off" ]; then
+  KIT_ARGS+=("--/app/runLoops/main/rateLimitEnabled=false")
+else
+  KIT_ARGS+=(
+    "--/app/runLoops/main/rateLimitEnabled=true"
+    "--/app/runLoops/main/rateLimitFrequency=$FPS_LIMIT"
+  )
+fi
+
+if [ "$WITH_ROS" -eq 0 ]; then
+  KIT_ARGS+=("--/isaac/startup/ros_bridge_extension=")
+fi
+
+CMD=()
+case "$MODE" in
+  full)
+    CMD=("$ISAAC_DIR/isaac-sim.sh")
+    [ "$WITH_ROS" -eq 0 ] && CMD+=("--no-ros-env")
+    ;;
+  fabric)
+    CMD=("$ISAAC_DIR/isaac-sim.fabric.sh")
+    [ "$WITH_ROS" -eq 0 ] && CMD+=("--no-ros-env")
+    ;;
+  newton)
+    CMD=("$ISAAC_DIR/isaac-sim.newton.sh")
+    [ "$WITH_ROS" -eq 0 ] && CMD+=("--no-ros-env")
+    ;;
+  base)
+    CMD=("$ISAAC_DIR/kit/kit" "$ISAAC_DIR/apps/isaacsim.exp.base.kit")
+    ;;
+esac
+
+# Resolve existing relative paths (including key=val) before changing cwd to ~/.cache/ov
+RESOLVED_EXTRA_ARGS=()
+for arg in "${EXTRA_ARGS[@]}"; do
+  if [[ "$arg" == *=* ]]; then
+    _k="${arg%%=*}"
+    _v="${arg#*=}"
+    if [[ -n "$_v" && "$_v" != *"://"* && "$_v" != /* ]] \
+       && { [[ "$_v" == */* ]] || [[ -f "$_v" && "$_v" == *.* ]]; } \
+       && [ -e "$_v" ]; then
+      RESOLVED_EXTRA_ARGS+=("${_k}=$(realpath -s "$_v")")
+      continue
+    fi
+  fi
+  if [[ "$arg" != -* && "$arg" != *"://"* && "$arg" != /* ]] \
+     && { [[ "$arg" == */* ]] || [[ -f "$arg" && "$arg" == *.* ]]; } \
+     && [ -e "$arg" ]; then
+    RESOLVED_EXTRA_ARGS+=("$(realpath -s "$arg")")
+  else
+    RESOLVED_EXTRA_ARGS+=("$arg")
+  fi
+done
+
+echo "[isaac-sim-fast] 模式=$MODE | P核=${PCORES:-all}(OMP=$OMP_NUM_THREADS) | 帧率上限=$FPS_LIMIT | ROS2=$WITH_ROS"
+mkdir -p "$HOME/.cache/ov"
+cd "$HOME/.cache/ov"
+set +e
+if [ -n "$PCORES" ] && command -v taskset >/dev/null 2>&1; then
+  taskset -c "$PCORES" "${CMD[@]}" "${KIT_ARGS[@]}" "${RESOLVED_EXTRA_ARGS[@]}"
+else
+  "${CMD[@]}" "${KIT_ARGS[@]}" "${RESOLVED_EXTRA_ARGS[@]}"
+fi
+RC=$?
+set -e
+exit "$RC"
