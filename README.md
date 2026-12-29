@@ -1,11 +1,34 @@
 # OMEN Linux GPU Unleash
 
-**HP OMEN 17 / 暗影精灵 8 Plus（主板 `8A1A`）的 Linux 统一散热、功耗释放、双模式切换与算力调优套件（v0.3.0）。**
+**HP OMEN 17 / 暗影精灵 8 Plus（主板 `8A1A`）的 Linux 散热、功耗释放、双模式切换与算力调优工具箱（v0.3.0）。**
 
-- **完整套件（`--profile full`，HP OMEN `8A1A` 专属硬件 + 通用工具集）**：整合**平滑双温控风扇曲线、NVIDIA 175W cTGP/PPAB 解锁与过温保护、CPU RAPL 功耗边界、DKMS 内核驱动（支持 Secure Boot）**，以及**独显/纯核显一键切换、无桌面 TTY 极限训练模式切换、Intel 大小核 P 核调度、RTD3 防重锁持久模式与 PCIe/Sysctl 算力调优**。
-- **通用工具集（`--profile toolkit`，任意 Intel + NVIDIA 混合显卡 Linux 笔记本可用）**：不依赖 `8A1A` 主板或 DKMS 内核驱动，直接提供 `gpu-mode`、`train-mode` / `desktop-mode`、`pcore-run`、`gnome-temp-scale`、`nvidia-persistenced` / `nvidia-cdi-refresh` systemd 防护、计算 sysctl 以及可选的 Isaac Sim / IsaacLab 启动加速（`--with-isaac`）。
+---
 
-*(非惠普官方工具；硬件层 DKMS 与风扇服务仍严格限定 `HP / 8A1A` + Linux `7.x`。)*
+## 先说清楚：为什么会有这个仓库？
+
+如果你刚点进仓库或 Release，可能会有点懵：*“怎么又是风扇驱动、又是功耗解锁、又是核显/独显切换、又是无桌面模式、又是 P 核绑核和 IOMMU？这是搞了一套什么莫名其妙的定制系统？”*
+
+**不是定制系统，更不是为了折腾而折腾。** 恰恰相反——这套东西全是我在 Ubuntu 上用游戏本跑深度学习 / 强化学习 / 仿真时，一点一点踩坑摸出来的。**最坑的地方在于：惠普和芯片厂商压根没给 Linux 做完整适配，装完系统后一切表面上“都能用、不报错”，但实际上你的机器一直在暗中锁功耗、压不住散热、掉 PCIe 带宽、把重计算塞给小核。** 很多人（包括最初的我）根本不知道这些缺陷的存在，还以为“Linux 下笔记本性能本来就这么差”。
+
+下面是默认装完 Ubuntu 后最典型、却**不会弹出任何报错**的 **8 个暗坑**，也是本仓库每个模块存在的唯一原因：
+
+| # | 默认装完 Linux 的隐形缺陷（不查根本不知道） | 实际后果 | 本仓库对应的模块 |
+|---|---|---|---|
+| **1** | **官方 OMEN Gaming Hub 没有 Linux 版，独显 cTGP/PPAB 默认锁着** | Windows 下开“狂暴模式”能跑满 175W（150W + 25W Dynamic Boost），装完 Linux 没官方软件，GPU 默默锁在低功耗墙，花钱买的 175W 根本放不出来 | `kernel/omen-ctgp` + `src/omen-hardware`（插电开启 175W cTGP/PPAB，带 >88°C 过温回退保护） |
+| **2** | **主线内核 `hp-wmi` 不开放风扇调速，BIOS 自动温控极度保守，且 `8A1A` 固件有停转坑** | 实测长训 GPU 飙到 83°C 还没见顶，原厂 BIOS 风扇却卡在 ~3100 RPM（最高能到 4700 RPM）导致热降频；而自己乱写 `pwm1=0` 还会触发 `8A1A` 固件 bug，让副风扇直接 **0 RPM 锁死 120 秒** | `kernel/hp-wmi-omen`（实机标定 4700 RPM 上限）+ `src/omen-hardware`（平滑双曲线 + 3°C 滞回不抽风 + 安全退出防停转） |
+| **3** | **CPU 功耗墙与 `thermald` 默认保守限流** | Linux 下 `thermald` 与 RAPL/EPP 容易过早压低 CPU 功耗，插电干活放不开；但无脑拉满又会撞 100°C 锯齿掉频 | `src/omen-hardware` 统一协调 CPU `PL1=75W / PL2=115W` 与 `thermald` 上界，保留正常高温保护 |
+| **4** | **混合显卡在 Linux 上“带出门费电发烫，切纯核显又满屏报错”** | 平时办公想彻底关独显静音续航，`prime-select` 没快捷入口；切纯核显后 `nvidia-powerd` / `nvidia-persistenced` / `nvidia-cdi-refresh` 还会持续报错或唤醒独显 | `tools/gpu-mode`（CLI + 桌面双图标一键切换 `work` / `eco`）+ 纯核显自动跳过 systemd drop-in |
+| **5** | **图形桌面白吃显存，关桌面跑训练又容易触发 RTD3 把 GPU 重锁** | Xorg/GNOME 常驻吃掉大量显存和 GPU 调度；但手动切 TTY 关桌面时，没开持久模式的 GPU 会掉进 RTD3 深度休眠导致功耗/解锁状态重锁，关 GDM 还常把人弹回黑屏 `tty1` | `tools/train-mode.sh`（TTY3 一键 `train-mode` / `desktop-mode` + 持久模式与 PCI `power/control=on` 防重锁）+ `nvidia-persistenced` drop-in |
+| **6** | **Intel 12 代+ 大小核把重计算与硬件中断派给慢 77% 的 E 核** | 像 i7-12800HX（8P + 8E），Linux 默认调度和中断会把训练/仿真线程以及 GPU/NVMe 中断丢到低频 E 核，造成莫名掉帧与算力波动 | `tools/pcore-run`（自动从 sysfs 识别 P 核并绑核设线程）+ `irqbalance` 排除 E 核 |
+| **7** | **开着 VT-d / IOMMU 时，Linux 默认 DMA 模式让 PCIe 4.0 x16 带宽暴跌 ~62%** | 最隐蔽的坑：BIOS 默认开 VT-d，Linux 不报任何错，但实测 GPU 锁页内存 H2D/D2H 带宽从 **`24.6 GB/s` 暴跌到 `9.4 GB/s`** | `package.py doctor` 自动检测提醒 + GRUB 追加 `iommu=pt`（实测恢复 `24.0–25.9 GB/s`） |
+| **8** | **X11 150% 小数缩放 2× 超采样拖垮 3D/仿真，首启编译着色器卡几分钟** | 2K 屏开 150% 缩放时 X11 实际渲染 `5120×2880` 再缩放，白白浪费 GPU/Xorg 算力；Isaac Sim / IsaacLab 首启无预热卡 2~3 分钟且默认帧率易空转 | `tools/gnome-temp-scale`（临时 100% 原生缩放不改 `monitors.xml`）+ 可选 `--with-isaac` 启动器与预热脚本 |
+
+> **一句话定位**：这不是魔改系统，而是一套**按需选用、可审查、可一键无损回滚**的补坑工具箱。
+> - **HP OMEN 17 (`8A1A`) 用户**：装默认 `--profile full`，一次性补齐上面所有硬件与系统短板（仅要风扇/功耗可装 `--profile core`）。
+> - **其他品牌 Intel + NVIDIA 混合显卡 Linux 笔记本用户**：装 `--profile toolkit`，不装任何 `8A1A` 专属内核驱动，直接用双模式切换、P 核调度、防 RTD3 重锁、临时 100% 缩放与 PCIe/sysctl 调优。
+> - **不跑 Isaac Sim / IsaacLab 的用户**：默认不安装 `--with-isaac`，零多余依赖。
+
+*(非惠普官方工具；硬件层 DKMS 与风扇服务仍严格校验 `HP / 8A1A` + Linux `7.x`，绝不会在不支持的主板上乱写硬件。)*
 
 ---
 

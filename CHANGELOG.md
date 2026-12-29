@@ -2,6 +2,20 @@
 
 ## 0.3.0 — 2026-12-29
 
+> **给第一次看到本 Release 的用户（为什么会有这么多模块？）**
+>
+> 这不是一套“私人魔改系统”，而是把游戏本（尤其是 HP OMEN 17 `8A1A` 及 Intel 大小核 + NVIDIA 混合显卡笔记本）在 Linux 下**官方没适配、系统也不会报错、却一直在暗中吃掉算力与散热的 8 个常见缺陷**逐一补齐的模块化工具箱：
+> 1. 官方 OMEN Gaming Hub 无 Linux 版 → 独显默认锁功耗跑不满 175W cTGP/PPAB（`omen-ctgp` + `omen-hardware`）；
+> 2. 主线 `hp-wmi` 不开放风扇调速、原厂 BIOS 长训压不住温度，且 `8A1A` 写 `pwm1=0` 会触发副风扇 0 RPM 锁死 120s（`hp-wmi-omen` + 平滑双曲线/3°C 滞回/安全退出）；
+> 3. Linux `thermald`/RAPL 默认偏保守，CPU 功耗边界未协同（`omen-hardware` 统一协调 PL1/PL2/EPP）；
+> 4. 混合显卡切纯核显续航麻烦，且切完后 NVIDIA 相关 systemd 服务报错（`gpu-mode` + 纯核显 drop-in）；
+> 5. 图形桌面占显存，切 TTY 关桌面训练又容易触发 RTD3 休眠导致 GPU 重锁（`train-mode` / `desktop-mode` + `nvidia-persistenced` 防重锁）；
+> 6. Intel 12 代+ 大小核把训练线程和中断塞给慢 77% 的 E 核（`pcore-run` + `irqbalance` 排除 E 核）；
+> 7. 开 VT-d/IOMMU 后默认 DMA 模式让 PCIe 4.0 x16 带宽暴跌 ~62%（`doctor` 自动提醒 + `iommu=pt` 恢复 `24~25.9 GB/s`）；
+> 8. X11 150% 小数缩放 2× 超采样拖慢 3D/仿真（`gnome-temp-scale` + 可选 `--with-isaac`）。
+>
+> 所有组件均模块化可自选且支持一键无损回滚：HP OMEN `8A1A` 用默认 `--profile full`，**其他品牌 Intel+NVIDIA 笔记本可直接用 `--profile toolkit`（不装任何主板专属驱动）**。
+
 - **Mode Switch #1 — GPU Power Mode (`tools/gpu-mode`)**:
   - Added one-click hybrid GPU mode switcher between full dedicated GPU (`work`), pure iGPU
     power-saving (`eco`), and PRIME `on-demand`, with both CLI and Zenity GUI (`--gui`) support.
